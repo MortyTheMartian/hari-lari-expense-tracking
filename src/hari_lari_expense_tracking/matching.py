@@ -69,6 +69,19 @@ def normalise_txn(txn_id: str | None) -> str:
     return _TXN_NOISE.sub("", txn_id).upper()
 
 
+def _sums_to(total: int, transfer_k: int, bills: int) -> bool:
+    """Whether a combination of bills accounts for a transfer.
+
+    Every amount is rounded up to the next thousand before it is stored, so a
+    combination of n bills carries up to n thousand of rounding that the single
+    transfer does not, always upwards. The real batch of five came to 982 k
+    against a transfer of 980 k with every figure read correctly, so a fixed
+    tolerance of 2 admitted it only by luck and a sixth bill would have missed.
+    """
+    gap = total - transfer_k
+    return -TOLERANCE_K_IDR <= gap <= bills + TOLERANCE_K_IDR
+
+
 def _amount_k(incoming: ExtractedExpense) -> int | None:
     exact = incoming.amount_idr
     return None if exact is None else round_up_to_k_idr(exact)
@@ -193,7 +206,7 @@ def _match_several_bills(incoming_k: int, nearby: Sequence[ExpenseRecord]) -> Ma
     for size in range(2, min(MAX_BILLS_PER_TRANSFER, len(unpaid)) + 1):
         for combination in combinations(unpaid, size):
             total = sum(c.amount_k_idr for c in combination)
-            if abs(total - incoming_k) <= TOLERANCE_K_IDR:
+            if _sums_to(total, incoming_k, size):
                 fits.append(combination)
         if fits:
             # Smaller combinations are the likelier reading, so once a size

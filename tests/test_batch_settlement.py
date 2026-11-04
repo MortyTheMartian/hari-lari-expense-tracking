@@ -50,6 +50,31 @@ def match(incoming, existing, recipients):
     return find_match(incoming, DocumentType.TRANSFER_RECEIPT, existing, recipients)
 
 
+def test_the_real_batch_of_five_settles_despite_the_rounding(recipients):
+    """The amounts actually photographed on 4 November 2026.
+
+    Rounding each bill up to the next thousand puts the five rows 2 k IDR above
+    the one transfer, because the transfer is rounded up once and the bills five
+    times. Every figure here is correct, so this has to settle rather than ask.
+    """
+    existing = bills(136, 99, 107, 380, 260)  # 982 k once rounded
+
+    result = match(transfer_of(980), existing, recipients)  # 979,712 IDR
+
+    assert result.kind is MatchKind.SETTLE_MANY
+    assert len(result.candidates) == 5
+
+
+def test_a_sixth_bill_does_not_fall_outside_the_rounding(recipients):
+    """Slack has to grow with the batch, or large batches become unmatchable."""
+    existing = bills(136, 99, 107, 380, 260, 150)  # each rounded up by nearly 1 k
+
+    result = match(transfer_of(1_126), existing, recipients)
+
+    assert result.kind is MatchKind.SETTLE_MANY
+    assert len(result.candidates) == 6
+
+
 def test_a_transfer_for_the_total_settles_every_bill_in_the_batch(recipients):
     existing = bills(269, 150, 80, 1_200, 45)
 

@@ -114,6 +114,14 @@ def test_several_bills_in_one_photo_are_to_be_totalled():
     assert "instead of returning a partial sum" in text
 
 
+def test_background_paper_does_not_count_as_another_bill():
+    """A clear 379,279 receipt was refused for the receipts behind it."""
+    text = flat()
+
+    assert "what the photo is **of**" in text
+    assert "belongs to a different photo" in text
+
+
 def test_the_third_level_is_optional_and_not_to_be_guessed():
     text = flat()
 

@@ -114,6 +114,11 @@ up their totals and return the sum, and say in `note` how many bills you counted
 what each came to. If you cannot see every total clearly enough to add them up, choose
 "inconclusive" instead of returning a partial sum.
 
+Judge that by what the photo is **of**, not by every piece of paper in the frame. These are
+snapshots taken on a desk, usually on top of the pile of receipts being worked through, so
+paper at the edges, out of focus, or showing only a corner belongs to a different photo.
+Read the document that fills the frame and ignore the rest.
+
 Set `currency` to what the document shows. It is almost always IDR. Do not convert
 anything into IDR yourself: record the printed figure and its currency.
 
