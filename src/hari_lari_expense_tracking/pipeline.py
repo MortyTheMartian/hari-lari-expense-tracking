@@ -13,9 +13,13 @@ from pathlib import Path
 
 from .classifier import ClassificationResult
 from .config import Settings
+from .expenses import build_expense, merge_evidence
+from .matching import Match, MatchKind, find_match
 from .pricing import Usage
-from .schema import Action, Classification, MessageKind
-from .store import MessageLog, MessageRecord
+from .recipients import RecipientBook
+from .schema import Action, Classification, MessageKind, ReviewStatus
+from .sheets import telegram_message_url
+from .store import ExpenseStore, MessageLog, MessageRecord
 from .telegram import Message, TelegramClient, Update
 
 log = logging.getLogger(__name__)
@@ -41,11 +45,15 @@ class ExpensePipeline:
         message_log: MessageLog,
         settings: Settings,
         classifier: Classifier | None = None,
+        expenses: ExpenseStore | None = None,
+        recipients: RecipientBook | None = None,
     ) -> None:
         self._telegram = telegram
         self._log = message_log
         self._settings = settings
         self._classify = classifier
+        self._expenses = expenses
+        self._recipients = recipients or RecipientBook.from_csv(settings.recipient_aliases_file)
 
     async def handle(self, update: Update) -> Outcome:
         message = update.effective_message
@@ -61,19 +69,19 @@ class ExpensePipeline:
         # Before anything that costs money: Telegram retries deliveries, and a
         # second pass over the same message is exactly the double expense this
         # service exists to prevent.
-        if self._log.seen(message.chat.id, message.message_id):
+        if await self._log.seen(message.chat.id, message.message_id):
             return Outcome(
                 Action.DUPLICATE_MESSAGE, f"message {message.message_id} already handled"
             )
 
         if not self._is_candidate(message):
-            return self._remember(message, Action.IGNORED, "no photo and no /expense command")
+            return await self._remember(message, Action.IGNORED, "no photo and no /expense command")
 
         image = await self._fetch_photo(message)
         photo_path = self._store_photo(message, image)
 
         if self._classify is None:
-            return self._remember(
+            return await self._remember(
                 message,
                 Action.AWAITING_CLASSIFIER,
                 "photo stored, classifier not wired up yet",
@@ -94,7 +102,9 @@ class ExpensePipeline:
         verdict = result.classification
 
         if verdict.kind is MessageKind.NOT_EXPENSE:
-            return self._remember(message, Action.IGNORED, verdict.note, photo_path, result=result)
+            return await self._remember(
+                message, Action.IGNORED, verdict.note, photo_path, result=result
+            )
 
         if verdict.kind is MessageKind.INCONCLUSIVE:
             return await self._ask_human(
@@ -110,12 +120,77 @@ class ExpensePipeline:
                 f"{self._settings.confidence_threshold:.2f}",
             )
 
-        return self._remember(
+        if self._expenses is None:
+            return await self._remember(
+                message,
+                Action.AWAITING_SHEET,
+                "read as an expense; no expense store is configured",
+                photo_path,
+                result=result,
+            )
+
+        return await self._file_expense(message, result, photo_path)
+
+    async def _file_expense(
+        self,
+        message: Message,
+        result: ClassificationResult,
+        photo_path: str | None,
+    ) -> Outcome:
+        """Create a row, complete one, recognise one we have, or ask."""
+        incoming = result.classification.expense
+        assert incoming is not None  # guaranteed by the Classification validator
+        document_type = result.classification.document_type
+        url = telegram_message_url(message.chat.id, message.message_id)
+
+        existing = await self._expenses.load_expenses()
+        match = find_match(incoming, document_type, existing, self._recipients)
+
+        if match.kind is MatchKind.DUPLICATE:
+            return await self._remember(
+                message,
+                Action.DUPLICATE_EXPENSE,
+                match.reason,
+                photo_path,
+                result=result,
+                expense_id=match.expense.expense_id if match.expense else None,
+                message_url=url,
+            )
+
+        if match.kind is MatchKind.ASK:
+            return await self._ask_human(
+                message, result, photo_path, match.reason, match=match, message_url=url
+            )
+
+        if match.kind is MatchKind.ENRICH and match.expense is not None:
+            merged = merge_evidence(match.expense, incoming, document_type, url)
+            await self._expenses.update_expense(merged)
+            return await self._remember(
+                message,
+                Action.ENRICHED_EXPENSE,
+                match.reason,
+                photo_path,
+                result=result,
+                expense_id=merged.expense_id,
+                message_url=url,
+            )
+
+        created = build_expense(
+            incoming,
+            document_type,
+            self._recipients,
+            message_url=url,
+            review_status=ReviewStatus.AUTO_CONFIRMED,
+        )
+        await self._expenses.append_expense(created)
+        return await self._remember(
             message,
-            Action.AWAITING_SHEET,
-            "read as an expense; the sheet writer is not built yet",
+            Action.CREATED_EXPENSE,
+            f"{created.expense_id}: {created.amount_k_idr} k IDR to {created.recipient}",
             photo_path,
             result=result,
+            expense_id=created.expense_id,
+            message_url=url,
         )
 
     async def _ask_human(
@@ -124,16 +199,34 @@ class ExpensePipeline:
         result: ClassificationResult,
         photo_path: str | None,
         why: str,
+        match: Match | None = None,
+        message_url: str | None = None,
     ) -> Outcome:
         owner = self._settings.telegram_owner_chat_id
         if owner is not None:
             try:
-                await self._telegram.send_message(owner, self._question(message, result, why))
+                await self._telegram.send_message(
+                    owner, self._question(message, result, why, match)
+                )
             except Exception:
                 log.exception("could not reach the owner about message %s", message.message_id)
-        return self._remember(message, Action.ASKED_HUMAN, why, photo_path, result=result)
+        return await self._remember(
+            message,
+            Action.ASKED_HUMAN,
+            why,
+            photo_path,
+            result=result,
+            message_url=message_url,
+        )
 
-    def _question(self, message: Message, result: ClassificationResult, why: str) -> str:
+    def _question(
+        self,
+        message: Message,
+        result: ClassificationResult,
+        why: str,
+        match: Match | None = None,
+    ) -> str:
+        """Everything needed to answer from a phone, without opening the sheet."""
         verdict = result.classification
         lines = [
             "I need a decision on an expense.",
@@ -143,15 +236,22 @@ class ExpensePipeline:
         ]
         if verdict.expense is not None:
             expense = verdict.expense
-            amount = f"{expense.amount:,.0f} {expense.currency.value}"
             lines += [
                 "",
                 f"Date      : {expense.document_date or 'not legible'}",
-                f"Amount    : {amount}",
+                f"Amount    : {expense.amount:,.0f} {expense.currency.value}",
                 f"Recipient : {expense.recipient or 'not legible'}",
                 f"Category  : {expense.category_1.value} / {expense.category_2.value}",
                 f"For       : {expense.description}",
             ]
+        if match is not None and match.candidates:
+            lines += ["", "Already on file:"]
+            for candidate in match.candidates[:3]:
+                lines.append(
+                    f"  {candidate.expense_id}  {candidate.expense_date or 'undated'}  "
+                    f"{candidate.amount_k_idr} k IDR  {candidate.recipient}  "
+                    f"({candidate.doc_status.value})"
+                )
         if message.body:
             lines += ["", f"The sender wrote: {message.body}"]
         return "\n".join(lines)
@@ -193,17 +293,19 @@ class ExpensePipeline:
         path.write_bytes(image)
         return str(path)
 
-    def _remember(
+    async def _remember(
         self,
         message: Message,
         action: Action,
         detail: str,
         photo_path: str | None = None,
         result: ClassificationResult | None = None,
+        expense_id: str | None = None,
+        message_url: str | None = None,
     ) -> Outcome:
         verdict: Classification | None = result.classification if result else None
         usage: Usage | None = result.usage if result else None
-        self._log.record(
+        await self._log.record(
             MessageRecord(
                 chat_id=message.chat.id,
                 message_id=message.message_id,
@@ -213,6 +315,8 @@ class ExpensePipeline:
                 action=action,
                 detail=detail,
                 photo_path=photo_path,
+                message_url=message_url,
+                expense_id=expense_id,
                 kind=verdict.kind.value if verdict else "",
                 confidence=verdict.confidence if verdict else 0.0,
                 classification=verdict.model_dump(mode="json") if verdict else None,

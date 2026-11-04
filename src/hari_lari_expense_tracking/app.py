@@ -10,7 +10,7 @@ from fastapi import FastAPI, Header, Request, Response
 from .classifier import build_classifier
 from .config import Settings, get_settings
 from .pipeline import ExpensePipeline
-from .store import JsonlMessageLog
+from .sheets import build_stores
 from .telegram import TelegramClient, Update
 
 log = logging.getLogger(__name__)
@@ -25,12 +25,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         telegram = TelegramClient(resolved.telegram_bot_token)
+        message_log, expenses = build_stores(resolved)
         app.state.telegram = telegram
         app.state.pipeline = ExpensePipeline(
             telegram=telegram,
-            message_log=JsonlMessageLog(resolved.message_log_path),
+            message_log=message_log,
             settings=resolved,
             classifier=build_classifier(resolved),
+            expenses=expenses,
         )
         try:
             yield

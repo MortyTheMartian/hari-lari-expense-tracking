@@ -42,6 +42,21 @@ class Settings(BaseSettings):
         "rows appear, lower it if it asks too often.",
     )
 
+    google_sheet_id: str = Field(
+        default="",
+        description="From the spreadsheet URL: docs.google.com/spreadsheets/d/<this>/edit",
+    )
+    google_service_account_file: Path = Field(
+        default=Path("service-account.json"),
+        description="The JSON key. Share the sheet with this account's email as Editor.",
+    )
+    google_service_account_json: str = Field(
+        default="",
+        description="The key's contents instead of a path, for Cloud Run and Secret Manager.",
+    )
+
+    recipient_aliases_file: Path = Path("config/recipient_aliases.csv")
+
     data_dir: Path = Path("data")
 
     @field_validator("telegram_group_chat_id", "telegram_owner_chat_id", mode="before")
@@ -59,6 +74,17 @@ class Settings(BaseSettings):
     @property
     def message_log_path(self) -> Path:
         return self.data_dir / "message_log.jsonl"
+
+    @property
+    def expenses_path(self) -> Path:
+        return self.data_dir / "expenses.jsonl"
+
+    @property
+    def has_sheet(self) -> bool:
+        """Whether the real spreadsheet is reachable, or local files stand in."""
+        return bool(self.google_sheet_id) and (
+            bool(self.google_service_account_json) or self.google_service_account_file.exists()
+        )
 
 
 @lru_cache

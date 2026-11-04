@@ -32,10 +32,9 @@ becomes a direct message asking for a decision rather than a guess written to th
 
 ## Status
 
-Messages arrive, get triaged, and get classified: a photo is read, the fields come back in
-a schema the code can trust, and anything uncertain becomes a direct message asking for a
-decision. The Sheets writer and the bill-to-transfer matching are not written yet, so a
-confident expense currently ends at `awaiting sheet` with its fields in the message log.
+End to end: a photo arrives, is read, is matched against the expenses already on file, and
+becomes a new row, a completed row, or a question. What is left is the tap-button replies
+for answering those questions, and deployment to Cloud Run.
 
 ## Setup
 
@@ -63,6 +62,32 @@ curl -s "https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/getMe"
 
 The bot also cannot start a conversation with you. Send it `/start` in a private chat once,
 so it is allowed to message you about expenses it is unsure about.
+
+### Reaching the spreadsheet
+
+In a Google Cloud project, enable the **Google Sheets API**, then create a service account
+under **IAM & Admin → Service Accounts**. It needs no project roles at all: its only
+permission comes from the spreadsheet itself. Add a **JSON key** and save it as
+`service-account.json` in the repo, which is git-ignored.
+
+Then share the spreadsheet with the service account's email address, which looks like
+`expense-bot@your-project.iam.gserviceaccount.com`, as an **Editor**, and put the
+spreadsheet id from its URL in `GOOGLE_SHEET_ID`. Finally:
+
+```bash
+uv run expense-bot init-sheet
+```
+
+That prints the address to share with, creates the `Expenses` and `MessageLog` tabs with
+their headers, and leaves every existing tab alone. Until `GOOGLE_SHEET_ID` and the key are
+both in place, the bot writes to `data/expenses.jsonl` and `data/message_log.jsonl` instead
+of failing, so the Telegram side can be worked on first.
+
+Receipt images are **not** copied into Google Drive. A service account has no Drive storage
+quota of its own, so uploads into a personal Drive fail in a confusing way. Instead each row
+links to the original Telegram message, which costs nothing, needs no second API, and opens
+the photo in its own thread with its caption, which is better provenance than a detached
+file. The images are also kept in `data/photos/`.
 
 ## Running it
 
@@ -131,6 +156,40 @@ estimate. Note that `gpt-5-mini` is deprecated and retires on 2026-12-11.
 Reasoning tokens are the thing to watch: they bill at the output rate and never appear in
 the answer, so a model left at a high reasoning effort can cost many times what the visible
 output suggests. Every call's token counts land in the message log for exactly this reason.
+
+## Matching a document to an expense
+
+This is the part the service exists for, and it is a matching problem rather than a
+duplicate check, which is why there are four possible answers instead of two.
+
+A **transaction reference** on a transfer receipt identifies the payment itself, so it
+settles the question outright: the same reference means the same payment, whatever the
+amount, date and recipient say. This is the case the spreadsheet's `Uncertainties` tab
+already records being resolved by hand — _"One 10j payment was sent twice, same screenshot,
+exactly the same transaction-id, I only put it once"_. The rule is deliberately strict:
+references are compared without punctuation or case, but label words are not stripped and
+two references that differ at all are two payments. It only applies to documents that
+actually evidence a payment, because a reference read off a bill is a misreading, and this
+rule overrides everything else.
+
+Failing that, a document is matched on **recipient, amount and date within a week**.
+Recipients are compared on a normalised prefix, because bank apps truncate names. A receipt
+that matches a bill with no payment yet **completes** it; a bill that matches a payment with
+no bill yet does the same in reverse.
+
+Everything else is a **question**, and that is the point rather than a shortcoming:
+
+- Two unpaid bills with the same recipient and amount, so which one a receipt settles is
+  not knowable.
+- A second receipt for an expense that already has one, which is either an instalment or
+  the same payment documented twice.
+- The same bill again, which cannot be told from two identical purchases on one day — and
+  construction materials do get bought twice in a day.
+- An amount within 2 k IDR of an expense on file but not equal to it.
+- A document in a currency the sheet does not total.
+
+Nothing is written while a question is open, and the question carries the figures and the
+rows already on file, so it can be answered from a phone.
 
 ## The sheet
 

@@ -17,7 +17,13 @@ from .classifier import build_classifier
 from .config import Settings, get_settings
 from .pipeline import ExpensePipeline
 from .pricing import MODEL_RATES
-from .store import JsonlMessageLog
+from .sheets import (
+    EXPENSES_TAB,
+    MESSAGE_LOG_TAB,
+    SheetsWorkbook,
+    build_stores,
+    service_account_email,
+)
 from .telegram import Message, TelegramClient
 
 
@@ -69,9 +75,13 @@ async def _poll(settings: Settings) -> int:
             print("Run `expense-bot delete-webhook` first.")
             return 1
 
-        message_log = JsonlMessageLog(settings.message_log_path)
+        message_log, expenses = build_stores(settings)
         pipeline = ExpensePipeline(
-            telegram, message_log, settings, classifier=build_classifier(settings)
+            telegram,
+            message_log,
+            settings,
+            classifier=build_classifier(settings),
+            expenses=expenses,
         )
         watching = settings.telegram_group_chat_id or "every chat (no group id set yet)"
         print(f"Polling. Watching: {watching}. Photos go to {settings.photo_dir}/")
@@ -179,6 +189,37 @@ def _costs(settings: Settings) -> int:
     return 0
 
 
+def _init_sheet(settings: Settings) -> int:
+    """Create the two tabs, and say what the sheet has to be shared with."""
+    email = service_account_email(settings)
+    print(f"service account : {email or 'could not read the credentials'}")
+    if not settings.google_sheet_id:
+        print("\nGOOGLE_SHEET_ID is not set. Take it from the spreadsheet URL:")
+        print("  docs.google.com/spreadsheets/d/<this part>/edit")
+        return 1
+    if email is None:
+        print(f"\nNo usable credentials. Expected {settings.google_service_account_file}")
+        print("or GOOGLE_SERVICE_ACCOUNT_JSON in the environment.")
+        return 1
+
+    try:
+        workbook = SheetsWorkbook.open(settings)
+        created = workbook.ensure_tabs()
+    except Exception as exc:
+        print(f"\nCould not open the spreadsheet: {exc}")
+        print(f"\nShare it with {email} as an Editor, then try again.")
+        return 1
+
+    if created:
+        print(f"created tabs    : {', '.join(created)}")
+    else:
+        print(f"tabs            : {EXPENSES_TAB} and {MESSAGE_LOG_TAB} were already there")
+    expenses = workbook._read_expenses()
+    print(f"expenses on file: {len(expenses)}")
+    print("\nThe existing tabs were not touched.")
+    return 0
+
+
 async def _set_webhook(settings: Settings, url: str) -> int:
     if not settings.telegram_webhook_secret:
         print("Refusing to set a webhook without TELEGRAM_WEBHOOK_SECRET.")
@@ -210,6 +251,7 @@ def main(argv: list[str] | None = None) -> int:
     classify.add_argument("--model", default=None, help="override OPENAI_MODEL for this run")
 
     commands.add_parser("costs", help="add up what the message log says we have spent")
+    commands.add_parser("init-sheet", help="create the Expenses and MessageLog tabs")
 
     set_webhook = commands.add_parser("set-webhook", help="point Telegram at a deployed URL")
     set_webhook.add_argument("url", help="https://<host>/telegram/webhook")
@@ -221,6 +263,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "costs":
         return _costs(settings)
+    if args.command == "init-sheet":
+        return _init_sheet(settings)
 
     handlers = {
         "whoami": lambda: _whoami(settings),

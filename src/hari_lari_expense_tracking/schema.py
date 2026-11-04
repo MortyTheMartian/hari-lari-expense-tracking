@@ -65,6 +65,14 @@ class DocStatus(StrEnum):
     TRANSFER_ONLY = "transfer only"
     BILL_AND_TRANSFER = "bill and transfer"
 
+    @property
+    def has_bill_evidence(self) -> bool:
+        return self in (DocStatus.BILL_ONLY, DocStatus.BILL_AND_TRANSFER)
+
+    @property
+    def has_transfer_evidence(self) -> bool:
+        return self in (DocStatus.TRANSFER_ONLY, DocStatus.BILL_AND_TRANSFER)
+
 
 class ReviewStatus(StrEnum):
     AUTO_CONFIRMED = "auto confirmed"
@@ -81,6 +89,7 @@ class Action(StrEnum):
     IGNORED = "ignored"
     ASKED_HUMAN = "asked human"
     DUPLICATE_MESSAGE = "duplicate message"
+    DUPLICATE_EXPENSE = "duplicate expense"
     AWAITING_CLASSIFIER = "awaiting classifier"
     AWAITING_SHEET = "awaiting sheet"
 
@@ -165,6 +174,60 @@ class ExtractedExpense(BaseModel):
         if self.currency is not Currency.IDR:
             return None
         return round(self.amount)
+
+
+class ExpenseRecord(BaseModel):
+    """One expense, which is one row in the `Expenses` sheet.
+
+    The row is the expense and the photos are its evidence, so a bill and the
+    transfer receipt that settles it share a row rather than competing for two.
+    `doc_status` says which evidence is present, which makes a missing receipt
+    visible instead of silent.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    expense_id: str
+    expense_date: date | None
+    category_1: Category1
+    category_2: Category2
+    description: str
+    recipient: str
+    amount_k_idr: int
+    amount_idr_exact: int | None
+    currency: Currency
+    original_amount: float | None
+    payment_method: PaymentMethod
+    doc_status: DocStatus
+    transfer_txn_id: str | None
+    bill_photo_url: str | None
+    transfer_photo_url: str | None
+    review_status: ReviewStatus
+    comment: str = ""
+
+    # Where the row sits in the sheet. Not a column; needed to update in place.
+    row_number: int | None = Field(default=None, exclude=True)
+
+    @property
+    def has_bill(self) -> bool:
+        return self.doc_status in (DocStatus.BILL_ONLY, DocStatus.BILL_AND_TRANSFER)
+
+    @property
+    def has_transfer(self) -> bool:
+        return self.doc_status in (DocStatus.TRANSFER_ONLY, DocStatus.BILL_AND_TRANSFER)
+
+
+def new_expense_id(when: date, suffix: str) -> str:
+    """Sortable and short enough to quote in a Telegram message."""
+    return f"exp_{when:%Y%m%d}_{suffix}"
+
+
+def doc_status_for(document_type: "DocumentType") -> DocStatus:
+    if document_type is DocumentType.BILL:
+        return DocStatus.BILL_ONLY
+    if document_type is DocumentType.BILL_AND_RECEIPT:
+        return DocStatus.BILL_AND_TRANSFER
+    return DocStatus.TRANSFER_ONLY
 
 
 class Classification(BaseModel):
