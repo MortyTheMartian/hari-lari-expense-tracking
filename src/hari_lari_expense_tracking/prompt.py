@@ -73,11 +73,23 @@ Set `kind` to one of:
   to be sure, or it could reasonably be either. Choose this rather than guessing. A
   person will look at it, which is cheap; a wrong expense in the books is not.
 
-Set `document_type` to "bill" for something we owe, "transfer_receipt" for proof that we
-paid, "bill_and_receipt" if one image shows both, and "none" when there is no document.
-A screen that confirms a completed payment, with words like "Berhasil", "Sukses",
-"Transaksi Berhasil", "Pembayaran Berhasil" or "Payment Successful", is a
-transfer_receipt, not a bill.
+Set `document_type` by asking **who produced the document**, not whether it was paid:
+
+- "bill": anything the seller produced. A handwritten nota or kwitansi, an invoice or
+  faktur, or a printed till receipt from a shop or supermarket. It is still a bill when it
+  is marked as settled, by "Lunas", "BAYAR", "KEMBALI", "DEBIT", a card name or "TERIMA
+  KASIH": someone paid at the counter, usually out of their own pocket, and the bank
+  transfer paying them back is a separate photo.
+- "transfer_receipt": a screenshot of our own banking or e-wallet app showing that money
+  left the account, from BCA, BRI, Mandiri, BNI, Permata, GoPay, OVO or DANA. These show
+  "Transfer Berhasil", "Transaksi Berhasil" or "Payment Successful" alongside a beneficiary
+  name, an account number and a reference number.
+- "bill_and_receipt": one image showing both of those at once. Uncommon.
+- "none": there is no document.
+
+A shop receipt is never a transfer_receipt, however plainly it says it was paid. The two
+are counted separately, and calling a receipt a transfer makes the bill look already
+reimbursed when it is not.
 
 ## Amounts
 

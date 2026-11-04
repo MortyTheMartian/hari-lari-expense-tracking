@@ -34,7 +34,9 @@ class Settings(BaseSettings):
         description="Reasoning tokens bill at the output rate and do not show up in "
         "the answer, so this is the main lever on cost per expense.",
     )
-    openai_max_output_tokens: int = 2000
+    # Reasoning tokens are spent from this same budget, so a hard photo can
+    # exhaust it and truncate the answer. Generous because unused room is free.
+    openai_max_output_tokens: int = 4000
 
     confidence_threshold: float = Field(
         default=0.75,

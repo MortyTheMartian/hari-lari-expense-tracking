@@ -14,6 +14,7 @@ from datetime import date
 from typing import TYPE_CHECKING
 
 from openai import AsyncOpenAI
+from pydantic import ValidationError
 
 from .pricing import Usage
 from .prompt import build_instructions
@@ -43,7 +44,7 @@ class OpenAIClassifier:
         api_key: str,
         model: str,
         reasoning_effort: str = "medium",
-        max_output_tokens: int = 2000,
+        max_output_tokens: int = 4000,
         client: AsyncOpenAI | None = None,
     ) -> None:
         self._client = client or AsyncOpenAI(api_key=api_key)
@@ -52,6 +53,29 @@ class OpenAIClassifier:
         self._max_output_tokens = max_output_tokens
 
     async def __call__(self, image: bytes | None, caption: str) -> ClassificationResult:
+        """Always returns a verdict. A photo it cannot read is inconclusive.
+
+        A creased, sideways invoice sends the model deep into reasoning, and
+        reasoning tokens come out of the same budget as the answer, so the JSON
+        gets cut off mid-sentence. The retry buys more room without asking a
+        different question; if that fails too the answer becomes inconclusive,
+        which puts the photo in front of a person. Raising instead would lose
+        the message entirely, because a webhook that fails is never redelivered.
+        """
+        try:
+            return await self._attempt(image, caption, self._max_output_tokens)
+        except (ValidationError, RefusedError) as first:
+            log.warning("unusable answer, retrying with a larger budget: %s", first)
+
+        try:
+            return await self._attempt(image, caption, self._max_output_tokens * 2)
+        except (ValidationError, RefusedError) as second:
+            log.error("%s could not read this photo: %s", self._model, second)
+            return self._inconclusive(second)
+
+    async def _attempt(
+        self, image: bytes | None, caption: str, max_output_tokens: int
+    ) -> ClassificationResult:
         content: list[dict[str, object]] = [
             {"type": "input_text", "text": self._user_text(caption)}
         ]
@@ -71,14 +95,12 @@ class OpenAIClassifier:
             input=[{"role": "user", "content": content}],
             text_format=Classification,
             reasoning={"effort": self._reasoning_effort},
-            max_output_tokens=self._max_output_tokens,
+            max_output_tokens=max_output_tokens,
         )
 
         usage = self._usage(response)
         parsed = response.output_parsed
         if parsed is None:
-            # Usually the output cap reached mid-answer, which truncates the
-            # JSON. Surfacing it as inconclusive would hide a real failure.
             raise RefusedError(
                 f"{self._model} returned no parsable answer "
                 f"(status={response.status!r}, {usage.summary()})"
@@ -88,6 +110,25 @@ class OpenAIClassifier:
             "classified as %s (%.2f): %s", parsed.kind.value, parsed.confidence, usage.summary()
         )
         return ClassificationResult(classification=parsed, usage=usage)
+
+    def _inconclusive(self, why: Exception) -> ClassificationResult:
+        """The tokens of a failed attempt are spent but not reported back.
+
+        The SDK validates as it parses, so a truncated answer arrives as an
+        exception with no usage attached. The cost of these is therefore missing
+        from the message log, which the note says so nobody trusts the total
+        more than it deserves.
+        """
+        return ClassificationResult(
+            classification=Classification(
+                kind=MessageKind.INCONCLUSIVE,
+                document_type=DocumentType.NONE,
+                confidence=0.0,
+                note=f"Could not be read in two attempts, so its cost is not counted: {why}",
+                expense=None,
+            ),
+            usage=Usage(self._model, 0, 0, 0, 0),
+        )
 
     def _user_text(self, caption: str) -> str:
         if caption:

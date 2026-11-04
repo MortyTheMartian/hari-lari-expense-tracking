@@ -82,6 +82,46 @@ def test_indonesian_payroll_words_are_explained():
     assert "Gaji" in instructions
 
 
+def test_a_paid_shop_receipt_is_still_a_bill():
+    """The rule that cost 980,000 rupiah.
+
+    Five supermarket till receipts were read as transfer receipts because they
+    showed "BAYAR" and "DEBIT BCA". That marked every bill as already
+    reimbursed, so the transfer that actually reimbursed them matched nothing
+    and was filed as a sixth expense.
+    """
+    text = flat()
+
+    assert "who produced the document" in text
+    assert "Lunas" in text and "BAYAR" in text and "DEBIT" in text
+    assert "still a bill when it is marked as settled" in text
+    assert "A shop receipt is never a transfer_receipt" in text
+
+
+def test_a_transfer_receipt_is_defined_as_our_own_bank_app():
+    text = flat()
+
+    assert "our own banking or e-wallet app" in text
+    for bank in ("BCA", "BRI", "Mandiri", "GoPay"):
+        assert bank in text
+
+
+def test_several_bills_in_one_photo_are_to_be_totalled():
+    text = flat()
+
+    assert "several separate bills" in text
+    assert "add up their totals" in text
+    assert "instead of returning a partial sum" in text
+
+
+def test_the_third_level_is_optional_and_not_to_be_guessed():
+    text = flat()
+
+    assert "Kitchen/Food" in text and "Bar/Drinks" in text
+    assert "return null otherwise" in text
+    assert "never guess the detail from the shop's name alone" in text
+
+
 def test_uncertainty_is_preferred_over_a_guess():
     instructions = flat()
 

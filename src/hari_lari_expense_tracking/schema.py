@@ -35,7 +35,14 @@ class MessageKind(StrEnum):
 
 
 class DocumentType(StrEnum):
-    """What the photo shows. A bill is what we owe, a receipt is what we paid."""
+    """Which side produced the photo, rather than whether it was paid.
+
+    A shop's till receipt is a BILL even though it proves payment: someone paid
+    at the counter out of their own pocket, and the bank transfer paying them
+    back arrives as its own photo. Only our banking app produces a
+    TRANSFER_RECEIPT. Confusing the two marks a bill as already reimbursed and
+    hides it from the matching.
+    """
 
     BILL = "bill"
     TRANSFER_RECEIPT = "transfer_receipt"
