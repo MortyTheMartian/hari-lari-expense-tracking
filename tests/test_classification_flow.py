@@ -1,0 +1,143 @@
+"""What the pipeline does once the classifier has given a verdict."""
+
+import json
+
+import pytest
+
+from hari_lari_expense_tracking.pipeline import ExpensePipeline
+from hari_lari_expense_tracking.schema import Action, MessageKind
+from hari_lari_expense_tracking.store import JsonlMessageLog
+from hari_lari_expense_tracking.telegram import Update
+
+from .conftest import OWNER_CHAT_ID, FakeClassifier, make_result, make_update
+
+
+def build(telegram, settings, classifier):
+    return ExpensePipeline(
+        telegram=telegram,
+        message_log=JsonlMessageLog(settings.message_log_path),
+        settings=settings,
+        classifier=classifier,
+    )
+
+
+def logged(settings) -> list[dict]:
+    text = settings.message_log_path.read_text(encoding="utf-8").strip()
+    return [json.loads(line) for line in text.splitlines() if line]
+
+
+async def handle(pipeline, **kwargs):
+    return await pipeline.handle(Update.model_validate(make_update(**kwargs)))
+
+
+async def test_a_confident_expense_is_held_for_the_sheet(telegram, settings):
+    classifier = FakeClassifier()
+    pipeline = build(telegram, settings, classifier)
+
+    outcome = await handle(pipeline, with_photo=True, caption="semen")
+
+    assert outcome.action is Action.AWAITING_SHEET
+    assert classifier.calls == [(telegram.photo_bytes, "semen")]
+
+
+async def test_the_verdict_and_its_cost_are_written_to_the_log(telegram, settings):
+    pipeline = build(telegram, settings, FakeClassifier())
+
+    await handle(pipeline, with_photo=True)
+
+    row = logged(settings)[0]
+    assert row["kind"] == MessageKind.EXPENSE.value
+    assert row["confidence"] == pytest.approx(0.95)
+    assert row["model"] == "gpt-6-luna"
+    assert row["input_tokens"] == 1700
+    assert row["reasoning_tokens"] == 200
+    assert row["cost_usd"] > 0
+    assert row["classification"]["expense"]["amount"] == 102_500.0
+
+
+async def test_a_photo_that_is_not_an_expense_is_recorded_and_dropped(telegram, settings):
+    classifier = FakeClassifier(
+        make_result(kind=MessageKind.NOT_EXPENSE, note="A photo of the building site.")
+    )
+    pipeline = build(telegram, settings, classifier)
+
+    outcome = await handle(pipeline, with_photo=True)
+
+    assert outcome.action is Action.IGNORED
+    assert "building site" in outcome.detail
+    assert logged(settings)[0]["kind"] == MessageKind.NOT_EXPENSE.value
+
+
+async def test_an_inconclusive_verdict_asks_the_owner(telegram, settings):
+    classifier = FakeClassifier(
+        make_result(kind=MessageKind.INCONCLUSIVE, note="The total is cut off.", expense=None)
+    )
+    pipeline = build(telegram, settings, classifier)
+
+    outcome = await handle(pipeline, with_photo=True)
+
+    assert outcome.action is Action.ASKED_HUMAN
+    assert len(telegram.sent) == 1
+    chat_id, text = telegram.sent[0]
+    assert chat_id == OWNER_CHAT_ID
+    assert "The total is cut off." in text
+
+
+async def test_an_expense_below_the_confidence_threshold_asks_rather_than_writes(
+    telegram, settings
+):
+    pipeline = build(telegram, settings, FakeClassifier(make_result(confidence=0.4)))
+
+    outcome = await handle(pipeline, with_photo=True)
+
+    assert outcome.action is Action.ASKED_HUMAN
+    assert "0.40 is below 0.75" in outcome.detail
+
+
+async def test_the_question_carries_the_figures_so_it_can_be_answered_from_the_phone(
+    telegram, settings
+):
+    pipeline = build(telegram, settings, FakeClassifier(make_result(confidence=0.4)))
+
+    await handle(pipeline, with_photo=True, caption="buat semen")
+
+    _, text = telegram.sent[0]
+    assert "102,500 IDR" in text
+    assert "I Wayan Test" in text
+    assert "Construction / Construction Materials" in text
+    assert "buat semen" in text
+
+
+async def test_raising_the_threshold_turns_a_written_expense_into_a_question(telegram, settings):
+    settings.confidence_threshold = 0.99
+    pipeline = build(telegram, settings, FakeClassifier(make_result(confidence=0.95)))
+
+    outcome = await handle(pipeline, with_photo=True)
+
+    assert outcome.action is Action.ASKED_HUMAN
+
+
+async def test_a_failed_direct_message_still_records_the_decision_as_needed(telegram, settings):
+    async def explode(chat_id, text, reply_to_message_id=None):
+        raise RuntimeError("the owner has never started a chat with the bot")
+
+    telegram.send_message = explode
+    pipeline = build(telegram, settings, FakeClassifier(make_result(confidence=0.1)))
+
+    outcome = await handle(pipeline, with_photo=True)
+
+    assert outcome.action is Action.ASKED_HUMAN
+    assert logged(settings)[0]["action"] == Action.ASKED_HUMAN.value
+
+
+async def test_a_text_only_expense_command_reaches_the_classifier_without_an_image(
+    telegram, settings
+):
+    classifier = FakeClassifier()
+    pipeline = build(telegram, settings, classifier)
+
+    await handle(pipeline, text="/expense 500k transport for Wayan, no receipt")
+
+    image, caption = classifier.calls[0]
+    assert image is None
+    assert "transport" in caption

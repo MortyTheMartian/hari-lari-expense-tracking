@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Header, Request, Response
 
+from .classifier import build_classifier
 from .config import Settings, get_settings
 from .pipeline import ExpensePipeline
 from .store import JsonlMessageLog
@@ -29,6 +30,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             telegram=telegram,
             message_log=JsonlMessageLog(resolved.message_log_path),
             settings=resolved,
+            classifier=build_classifier(resolved),
         )
         try:
             yield

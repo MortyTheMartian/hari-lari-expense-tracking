@@ -1,9 +1,76 @@
 import pytest
 
+from hari_lari_expense_tracking.categories import Category1, Category2
+from hari_lari_expense_tracking.classifier import ClassificationResult
 from hari_lari_expense_tracking.config import Settings
+from hari_lari_expense_tracking.pricing import Usage
+from hari_lari_expense_tracking.schema import (
+    Classification,
+    Currency,
+    DocumentType,
+    ExtractedExpense,
+    MessageKind,
+    PaymentMethod,
+)
 
 GROUP_CHAT_ID = -1002223334445
 OWNER_CHAT_ID = 777001
+
+
+def make_expense(**overrides) -> ExtractedExpense:
+    fields = {
+        "document_date": "2026-11-04",
+        "category_1": Category1.CONSTRUCTION,
+        "category_2": Category2.CONSTRUCTION_MATERIALS,
+        "description": "cement and sand",
+        "recipient": "I Wayan Test",
+        "currency": Currency.IDR,
+        "amount": 102_500.0,
+        "payment_method": PaymentMethod.BANK_TRANSFER,
+        "transfer_txn_id": "TRX-9981",
+    }
+    return ExtractedExpense(**(fields | overrides))
+
+
+def make_result(
+    kind: MessageKind = MessageKind.EXPENSE,
+    confidence: float = 0.95,
+    expense: ExtractedExpense | None = None,
+    note: str = "A bank transfer receipt with a legible total.",
+    cost_tokens: tuple[int, int] = (1700, 450),
+) -> ClassificationResult:
+    if kind is MessageKind.EXPENSE and expense is None:
+        expense = make_expense()
+    return ClassificationResult(
+        classification=Classification(
+            kind=kind,
+            document_type=(
+                DocumentType.TRANSFER_RECEIPT if kind is MessageKind.EXPENSE else DocumentType.NONE
+            ),
+            confidence=confidence,
+            note=note,
+            expense=expense,
+        ),
+        usage=Usage(
+            model="gpt-6-luna",
+            input_tokens=cost_tokens[0],
+            cached_input_tokens=0,
+            output_tokens=cost_tokens[1],
+            reasoning_tokens=200,
+        ),
+    )
+
+
+class FakeClassifier:
+    """Returns a prepared verdict and remembers what it was asked."""
+
+    def __init__(self, result: ClassificationResult | None = None) -> None:
+        self.result = result or make_result()
+        self.calls: list[tuple[bytes | None, str]] = []
+
+    async def __call__(self, image: bytes | None, caption: str) -> ClassificationResult:
+        self.calls.append((image, caption))
+        return self.result
 
 
 @pytest.fixture

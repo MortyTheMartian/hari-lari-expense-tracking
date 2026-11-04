@@ -32,8 +32,18 @@ class MessageRecord(BaseModel):
     detail: str = ""
     photo_path: str | None = None
     expense_id: str | None = None
+
+    # The verdict, kept so a prompt change can be replayed against real history
+    # instead of being judged by impression.
+    kind: str = ""
+    confidence: float = 0.0
+    classification: dict | None = None
+
+    model: str = ""
     input_tokens: int = 0
+    cached_input_tokens: int = 0
     output_tokens: int = 0
+    reasoning_tokens: int = 0
     cost_usd: float = 0.0
 
     @property

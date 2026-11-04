@@ -32,10 +32,10 @@ becomes a direct message asking for a decision rather than a guess written to th
 
 ## Status
 
-The data model and the Telegram plumbing are in place and tested: messages arrive, the
-wrong ones are dropped for free, redeliveries are recognised, and photos are stored. The
-classifier, the Sheets writer and the bill-to-transfer matching are not yet written, so a
-photo currently ends at `awaiting classifier`.
+Messages arrive, get triaged, and get classified: a photo is read, the fields come back in
+a schema the code can trust, and anything uncertain becomes a direct message asking for a
+decision. The Sheets writer and the bill-to-transfer matching are not written yet, so a
+confident expense currently ends at `awaiting sheet` with its fields in the message log.
 
 ## Setup
 
@@ -86,6 +86,51 @@ will not do both:
 uv run expense-bot set-webhook https://<your-cloud-run-host>/telegram/webhook
 uv run expense-bot delete-webhook   # to go back to polling
 ```
+
+To work on the classifier, run it straight against image files, with no Telegram involved.
+This prints the verdict and what the call cost side by side, which is the only honest way
+to weigh accuracy against price:
+
+```bash
+uv run expense-bot classify data/photos/*.jpg
+uv run expense-bot classify a-bill.jpg --model gpt-6.1-terra --caption "semen"
+uv run expense-bot costs    # what the message log says we have spent so far
+```
+
+## The classifier
+
+The reply comes back through OpenAI structured outputs, so the schema in `schema.py`
+constrains what the model may answer rather than politely asking it to: a reply that is not
+a valid `Classification` cannot come back, and a sub-category that does not belong under
+its top-level category is rejected before it reaches the sheet.
+
+Three rules in `prompt.py` exist because of specific ways this goes wrong on Indonesian
+documents, and each has a test pinning it down:
+
+- **Thousands separators are dots.** `Rp 102.500` is a hundred and two thousand five
+  hundred rupiah, not a hundred and two. Misreading it is a thousand-fold error, which
+  makes it the most expensive mistake available. The local shorthand `10j` for ten million
+  is covered too.
+- **Dates are day-first.** `04/11/2026` is 4 November, and month names may be Indonesian.
+- **A transfer receipt names both parties.** `Penerima` is the payee and `Pengirim` is us,
+  so the labels decide who goes in `recipient`. Names truncated by the bank app are copied
+  as printed rather than completed, because that is what the sheet already holds.
+
+When the model cannot tell, it is told to answer `inconclusive` rather than guess, and
+anything below `CONFIDENCE_THRESHOLD` becomes a question instead of a row. A person
+glancing at a photo is cheap; a wrong expense in the books is not.
+
+### Model and cost
+
+The default is `gpt-6-luna` at $0.10 per million input tokens and $0.50 per million output,
+which makes a photo cost well under a tenth of a cent and leaves room to raise
+`OPENAI_REASONING_EFFORT` if accuracy needs it. `OPENAI_MODEL` switches models and
+`pricing.py` holds the rates, so `expense-bot costs` reports real money rather than an
+estimate. Note that `gpt-5-mini` is deprecated and retires on 2026-12-11.
+
+Reasoning tokens are the thing to watch: they bill at the output rate and never appear in
+the answer, so a model left at a high reasoning effort can cost many times what the visible
+output suggests. Every call's token counts land in the message log for exactly this reason.
 
 ## The sheet
 

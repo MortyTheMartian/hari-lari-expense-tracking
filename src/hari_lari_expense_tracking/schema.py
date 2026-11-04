@@ -82,6 +82,7 @@ class Action(StrEnum):
     ASKED_HUMAN = "asked human"
     DUPLICATE_MESSAGE = "duplicate message"
     AWAITING_CLASSIFIER = "awaiting classifier"
+    AWAITING_SHEET = "awaiting sheet"
 
 
 # --------------------------------------------------------------------------- #

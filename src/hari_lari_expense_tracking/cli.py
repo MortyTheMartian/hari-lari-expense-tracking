@@ -8,13 +8,17 @@ Never both at once: Telegram refuses to poll while a webhook is set.
 
 import argparse
 import asyncio
+import json
 import logging
 import sys
+from pathlib import Path
 
+from .classifier import build_classifier
 from .config import Settings, get_settings
 from .pipeline import ExpensePipeline
+from .pricing import MODEL_RATES
 from .store import JsonlMessageLog
-from .telegram import TelegramClient
+from .telegram import Message, TelegramClient
 
 
 def _configure_logging(verbose: bool) -> None:
@@ -23,6 +27,8 @@ def _configure_logging(verbose: bool) -> None:
         format="%(asctime)s  %(levelname)-7s %(message)s",
         datefmt="%H:%M:%S",
     )
+    # httpx logs every request URL, and the bot token is part of the Telegram URL.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
 
 
 async def _whoami(settings: Settings) -> int:
@@ -46,6 +52,14 @@ async def _whoami(settings: Settings) -> int:
     return 0
 
 
+def _describe_chat(message: Message | None) -> str:
+    """The id plus the title, because the id alone is how you pick the wrong group."""
+    if message is None:
+        return "?"
+    title = message.chat.title or message.chat.type
+    return f"chat {message.chat.id} ({title})" if title else f"chat {message.chat.id}"
+
+
 async def _poll(settings: Settings) -> int:
     """Long-poll for updates and run each one through the pipeline."""
     async with TelegramClient(settings.telegram_bot_token) as telegram:
@@ -56,7 +70,9 @@ async def _poll(settings: Settings) -> int:
             return 1
 
         message_log = JsonlMessageLog(settings.message_log_path)
-        pipeline = ExpensePipeline(telegram, message_log, settings)
+        pipeline = ExpensePipeline(
+            telegram, message_log, settings, classifier=build_classifier(settings)
+        )
         watching = settings.telegram_group_chat_id or "every chat (no group id set yet)"
         print(f"Polling. Watching: {watching}. Photos go to {settings.photo_dir}/")
         print("Send something to the group; Ctrl-C to stop.")
@@ -66,7 +82,7 @@ async def _poll(settings: Settings) -> int:
             for update in await telegram.get_updates(offset=offset):
                 offset = update.update_id + 1
                 message = update.effective_message
-                where = f"chat {message.chat.id}" if message else "?"
+                where = _describe_chat(message)
                 who = message.sender.label if message and message.sender else "?"
                 try:
                     outcome = await pipeline.handle(update)
@@ -74,6 +90,93 @@ async def _poll(settings: Settings) -> int:
                     print(f"  {where} from {who}: FAILED {exc}")
                     continue
                 print(f"  {where} from {who}: {outcome}")
+
+
+async def _classify(settings: Settings, paths: list[str], caption: str, model: str | None) -> int:
+    """Run image files through the classifier without involving Telegram.
+
+    This is how a real bill becomes a test case: the verdict and its cost are
+    printed side by side, so accuracy and price can be judged together.
+    """
+    if model:
+        settings = settings.model_copy(update={"openai_model": model})
+    classifier = build_classifier(settings)
+    if classifier is None:
+        print("Set OPENAI_API_KEY in .env first.")
+        return 1
+
+    print(f"model: {settings.openai_model}  reasoning: {settings.openai_reasoning_effort}")
+    total = 0.0
+    failures = 0
+    for raw in paths:
+        path = Path(raw)
+        print(f"\n{'=' * 70}\n{path.name}")
+        try:
+            result = await classifier(path.read_bytes(), caption)
+        except Exception as exc:  # noqa: BLE001 - report and move to the next file
+            print(f"  FAILED: {exc}")
+            failures += 1
+            continue
+        verdict = result.classification
+        total += result.usage.cost_usd
+        print(f"  verdict    : {verdict.kind.value} ({verdict.document_type.value})")
+        print(f"  confidence : {verdict.confidence:.2f}")
+        print(f"  note       : {verdict.note}")
+        if verdict.expense is not None:
+            expense = verdict.expense
+            print(f"  date       : {expense.document_date}")
+            print(f"  amount     : {expense.amount:,.0f} {expense.currency.value}")
+            if expense.amount_idr is not None:
+                from .schema import round_up_to_k_idr
+
+                print(f"  k IDR      : {round_up_to_k_idr(expense.amount_idr)}")
+            print(f"  recipient  : {expense.recipient}")
+            print(f"  category   : {expense.category_1.value} / {expense.category_2.value}")
+            print(f"  for        : {expense.description}")
+            print(f"  txn id     : {expense.transfer_txn_id}")
+        print(f"  cost       : {result.usage.summary()}")
+
+    if len(paths) > 1:
+        print(f"\n{'=' * 70}")
+        print(f"{len(paths)} images, {failures} failed, ${total:.5f} total")
+        print(f"${total / len(paths):.5f} per image, so ${total / len(paths) * 2:.5f} per")
+        print("expense if each one arrives as a bill and a transfer receipt.")
+    return 1 if failures else 0
+
+
+def _costs(settings: Settings) -> int:
+    """Add up what the message log says we have spent."""
+    path = settings.message_log_path
+    if not path.exists():
+        print(f"No message log at {path} yet.")
+        return 0
+
+    by_action: dict[str, int] = {}
+    by_model: dict[str, list[float]] = {}
+    total = 0.0
+    classified = 0
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        by_action[row["action"]] = by_action.get(row["action"], 0) + 1
+        cost = row.get("cost_usd") or 0.0
+        total += cost
+        if row.get("model"):
+            by_model.setdefault(row["model"], []).append(cost)
+            classified += 1
+
+    print(f"messages : {sum(by_action.values())}")
+    for action, count in sorted(by_action.items(), key=lambda item: -item[1]):
+        print(f"  {count:5d}  {action}")
+    print(f"\nclassified : {classified}")
+    for model, costs in by_model.items():
+        rated = "" if model in MODEL_RATES else "  (no published rate, counted as $0)"
+        print(f"  {model}: {len(costs)} calls, ${sum(costs):.5f}{rated}")
+    if classified:
+        print(f"\ntotal ${total:.5f}, ${total / classified:.5f} per classified message")
+        print(f"about ${total / classified * 2:.5f} per expense at two photos each")
+    return 0
 
 
 async def _set_webhook(settings: Settings, url: str) -> int:
@@ -100,6 +203,14 @@ def main(argv: list[str] | None = None) -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("whoami", help="check the token, privacy mode and webhook")
     commands.add_parser("poll", help="watch the group locally, without a public URL")
+
+    classify = commands.add_parser("classify", help="classify image files from disk")
+    classify.add_argument("paths", nargs="+", help="image files, e.g. data/photos/*.jpg")
+    classify.add_argument("--caption", default="", help="pretend the sender wrote this")
+    classify.add_argument("--model", default=None, help="override OPENAI_MODEL for this run")
+
+    commands.add_parser("costs", help="add up what the message log says we have spent")
+
     set_webhook = commands.add_parser("set-webhook", help="point Telegram at a deployed URL")
     set_webhook.add_argument("url", help="https://<host>/telegram/webhook")
     commands.add_parser("delete-webhook", help="stop webhook delivery, re-enable polling")
@@ -108,9 +219,13 @@ def main(argv: list[str] | None = None) -> int:
     _configure_logging(args.verbose)
     settings = get_settings()
 
+    if args.command == "costs":
+        return _costs(settings)
+
     handlers = {
         "whoami": lambda: _whoami(settings),
         "poll": lambda: _poll(settings),
+        "classify": lambda: _classify(settings, args.paths, args.caption, args.model),
         "set-webhook": lambda: _set_webhook(settings, args.url),
         "delete-webhook": lambda: _delete_webhook(settings),
     }

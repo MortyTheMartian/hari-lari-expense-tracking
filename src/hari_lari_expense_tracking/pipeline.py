@@ -11,8 +11,10 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+from .classifier import ClassificationResult
 from .config import Settings
-from .schema import Action, Classification
+from .pricing import Usage
+from .schema import Action, Classification, MessageKind
 from .store import MessageLog, MessageRecord
 from .telegram import Message, TelegramClient, Update
 
@@ -20,7 +22,7 @@ log = logging.getLogger(__name__)
 
 EXPENSE_COMMAND = "/expense"
 
-Classifier = Callable[[bytes | None, str], Awaitable[Classification]]
+Classifier = Callable[[bytes | None, str], Awaitable[ClassificationResult]]
 
 
 @dataclass(frozen=True)
@@ -65,11 +67,10 @@ class ExpensePipeline:
             )
 
         if not self._is_candidate(message):
-            return self._remember(
-                message, Action.IGNORED, "no photo and no /expense command", photo_path=None
-            )
+            return self._remember(message, Action.IGNORED, "no photo and no /expense command")
 
-        photo_path = await self._save_photo(message)
+        image = await self._fetch_photo(message)
+        photo_path = self._store_photo(message, image)
 
         if self._classify is None:
             return self._remember(
@@ -79,9 +80,81 @@ class ExpensePipeline:
                 photo_path=photo_path,
             )
 
-        raise NotImplementedError("classification and sheet writing land in the next step")
+        result = await self._classify(image, message.body)
+        return await self._act_on(message, result, photo_path)
 
     # ----------------------------------------------------------------- #
+
+    async def _act_on(
+        self,
+        message: Message,
+        result: ClassificationResult,
+        photo_path: str | None,
+    ) -> Outcome:
+        verdict = result.classification
+
+        if verdict.kind is MessageKind.NOT_EXPENSE:
+            return self._remember(message, Action.IGNORED, verdict.note, photo_path, result=result)
+
+        if verdict.kind is MessageKind.INCONCLUSIVE:
+            return await self._ask_human(
+                message, result, photo_path, "the classifier could not decide"
+            )
+
+        if verdict.confidence < self._settings.confidence_threshold:
+            return await self._ask_human(
+                message,
+                result,
+                photo_path,
+                f"confidence {verdict.confidence:.2f} is below "
+                f"{self._settings.confidence_threshold:.2f}",
+            )
+
+        return self._remember(
+            message,
+            Action.AWAITING_SHEET,
+            "read as an expense; the sheet writer is not built yet",
+            photo_path,
+            result=result,
+        )
+
+    async def _ask_human(
+        self,
+        message: Message,
+        result: ClassificationResult,
+        photo_path: str | None,
+        why: str,
+    ) -> Outcome:
+        owner = self._settings.telegram_owner_chat_id
+        if owner is not None:
+            try:
+                await self._telegram.send_message(owner, self._question(message, result, why))
+            except Exception:
+                log.exception("could not reach the owner about message %s", message.message_id)
+        return self._remember(message, Action.ASKED_HUMAN, why, photo_path, result=result)
+
+    def _question(self, message: Message, result: ClassificationResult, why: str) -> str:
+        verdict = result.classification
+        lines = [
+            "I need a decision on an expense.",
+            "",
+            f"Why: {why}.",
+            f"What I saw: {verdict.note}",
+        ]
+        if verdict.expense is not None:
+            expense = verdict.expense
+            amount = f"{expense.amount:,.0f} {expense.currency.value}"
+            lines += [
+                "",
+                f"Date      : {expense.document_date or 'not legible'}",
+                f"Amount    : {amount}",
+                f"Recipient : {expense.recipient or 'not legible'}",
+                f"Category  : {expense.category_1.value} / {expense.category_2.value}",
+                f"For       : {expense.description}",
+            ]
+        if message.body:
+            lines += ["", f"The sender wrote: {message.body}"]
+        return "\n".join(lines)
 
     def _is_watched_chat(self, message: Message) -> bool:
         """An unset group id means "watch everything", which is how you find the id."""
@@ -99,20 +172,25 @@ class ExpensePipeline:
             return True
         return message.body.lower().startswith(EXPENSE_COMMAND)
 
-    async def _save_photo(self, message: Message) -> str | None:
-        """Keep the original image: it is the evidence behind the row.
-
-        Stored under the chat and message id, so the file name alone says which
-        message it came from and re-running cannot produce a second copy.
-        """
+    async def _fetch_photo(self, message: Message) -> bytes | None:
         photo = message.largest_photo
         if photo is None:
             return None
-        data = await self._telegram.download_photo(photo.file_id)
+        return await self._telegram.download_photo(photo.file_id)
+
+    def _store_photo(self, message: Message, image: bytes | None) -> str | None:
+        """Keep the original image: it is the evidence behind the row.
+
+        Named after the chat and message it came from, so re-running cannot
+        produce a second copy.
+        """
+        photo = message.largest_photo
+        if photo is None or image is None:
+            return None
         directory: Path = self._settings.photo_dir
         directory.mkdir(parents=True, exist_ok=True)
         path = directory / f"{message.chat.id}_{message.message_id}_{photo.file_unique_id}.jpg"
-        path.write_bytes(data)
+        path.write_bytes(image)
         return str(path)
 
     def _remember(
@@ -120,8 +198,11 @@ class ExpensePipeline:
         message: Message,
         action: Action,
         detail: str,
-        photo_path: str | None,
+        photo_path: str | None = None,
+        result: ClassificationResult | None = None,
     ) -> Outcome:
+        verdict: Classification | None = result.classification if result else None
+        usage: Usage | None = result.usage if result else None
         self._log.record(
             MessageRecord(
                 chat_id=message.chat.id,
@@ -132,6 +213,15 @@ class ExpensePipeline:
                 action=action,
                 detail=detail,
                 photo_path=photo_path,
+                kind=verdict.kind.value if verdict else "",
+                confidence=verdict.confidence if verdict else 0.0,
+                classification=verdict.model_dump(mode="json") if verdict else None,
+                model=usage.model if usage else "",
+                input_tokens=usage.input_tokens if usage else 0,
+                cached_input_tokens=usage.cached_input_tokens if usage else 0,
+                output_tokens=usage.output_tokens if usage else 0,
+                reasoning_tokens=usage.reasoning_tokens if usage else 0,
+                cost_usd=usage.cost_usd if usage else 0.0,
             )
         )
         return Outcome(action, detail)
