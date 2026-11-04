@@ -95,11 +95,22 @@ class Settings(BaseSettings):
         return self.data_dir / "expenses.jsonl"
 
     @property
+    def missing_for_sheet(self) -> str | None:
+        """Which half of the Google setup is absent, or None when both are there.
+
+        Worth naming, because the credentials are a path: the variable can be
+        set in .env while the file it points at does not exist.
+        """
+        if not self.google_sheet_id:
+            return "GOOGLE_SHEET_ID is not set"
+        if self.google_service_account_json or self.google_service_account_file.exists():
+            return None
+        return f"{self.google_service_account_file} does not exist"
+
+    @property
     def has_sheet(self) -> bool:
         """Whether the real spreadsheet is reachable, or local files stand in."""
-        return bool(self.google_sheet_id) and (
-            bool(self.google_service_account_json) or self.google_service_account_file.exists()
-        )
+        return self.missing_for_sheet is None
 
 
 @lru_cache

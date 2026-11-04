@@ -277,7 +277,7 @@ def _config(settings: Settings) -> int:
                 if settings.google_service_account_file.exists()
                 else ""
             ),
-            f"expected {settings.google_service_account_file}",
+            f"no file at {settings.google_service_account_file} (the .env line is a path)",
         )
     email = service_account_email(settings)
     if email:

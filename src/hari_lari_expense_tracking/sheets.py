@@ -325,7 +325,8 @@ def build_stores(settings: Settings) -> tuple[MessageLog, ExpenseStore]:
         workbook = SheetsWorkbook.open(settings)
         return SheetsMessageLog(workbook), SheetsExpenseStore(workbook)
     log.warning(
-        "no spreadsheet configured; writing to %s and %s instead",
+        "not using the spreadsheet (%s); writing to %s and %s instead",
+        settings.missing_for_sheet,
         settings.message_log_path,
         settings.expenses_path,
     )
