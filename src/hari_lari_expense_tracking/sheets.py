@@ -242,6 +242,11 @@ class SheetsWorkbook:
     def _tab(self, title: str) -> gspread.Worksheet:
         return self._spreadsheet.worksheet(title)
 
+    @property
+    def expense_tab(self) -> gspread.Worksheet:
+        """The expense tab itself, for the one-off tidying of its history."""
+        return self._tab(EXPENSES_TAB)
+
     # --- expenses ------------------------------------------------------ #
 
     def _expense_headers(self) -> list[str]:

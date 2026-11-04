@@ -17,6 +17,7 @@ from .classifier import build_classifier
 from .config import Settings, get_settings
 from .pipeline import ExpensePipeline
 from .pricing import MODEL_RATES
+from .review import clean_spreadsheet
 from .sheets import (
     EXPENSE_COLUMNS,
     EXPENSES_TAB,
@@ -300,6 +301,46 @@ def _config(settings: Settings) -> int:
     return 0
 
 
+def _clean(settings: Settings, apply: bool) -> int:
+    """Tidy the categories and recipients the history was kept with.
+
+    Reads the spreadsheet as it stands now, writes those values to a backup
+    file, and produces a workbook with every change marked. The spreadsheet
+    itself is only touched with --apply, so the usual run is safe to repeat
+    after the sheet has been edited by hand.
+    """
+    if not settings.has_sheet:
+        print(f"No spreadsheet to clean: {settings.missing_for_sheet}")
+        return 1
+
+    try:
+        workbook = SheetsWorkbook.open(settings)
+        report, written = clean_spreadsheet(workbook.expense_tab, settings.data_dir, apply=apply)
+    except Exception as exc:
+        print(f"Could not clean the spreadsheet: {exc}")
+        return 1
+
+    print(f"rows read       : {len(report.rows)}")
+    print(f"rows to change  : {len(report.changed)}")
+    print(f"cells to change : {report.cells_changed}")
+    print(f"backup          : {report.backup_path}")
+    print(f"review copy     : {report.workbook_path}")
+
+    if report.unresolved:
+        print(f"\nstill not in the vocabulary ({len(report.unresolved)} rows, marked in orange):")
+        for row in report.unresolved[:10]:
+            print(
+                f"  row {row.row_number}: {row.values.get('Expense Category1')}"
+                f" / {row.values.get('Expense Category2')}"
+            )
+
+    if apply:
+        print(f"\nWrote {written} cells back to the spreadsheet.")
+    else:
+        print("\nThe spreadsheet was not touched. Re-run with --apply to write these back.")
+    return 0
+
+
 def _init_sheet(settings: Settings) -> int:
     """Check the expense headers, create the message log, name the account.
 
@@ -376,6 +417,13 @@ def main(argv: list[str] | None = None) -> int:
     commands.add_parser("config", help="what is configured and what is missing")
     commands.add_parser("init-sheet", help="create the Expenses and MessageLog tabs")
 
+    clean = commands.add_parser("clean", help="tidy the hand-kept categories and recipients")
+    clean.add_argument(
+        "--apply",
+        action="store_true",
+        help="write the corrections back; without it only the review copy is made",
+    )
+
     set_webhook = commands.add_parser("set-webhook", help="point Telegram at a deployed URL")
     set_webhook.add_argument("url", help="https://<host>/telegram/webhook")
     commands.add_parser("delete-webhook", help="stop webhook delivery, re-enable polling")
@@ -390,6 +438,8 @@ def main(argv: list[str] | None = None) -> int:
         return _config(settings)
     if args.command == "init-sheet":
         return _init_sheet(settings)
+    if args.command == "clean":
+        return _clean(settings, args.apply)
 
     handlers = {
         "whoami": lambda: _whoami(settings),
