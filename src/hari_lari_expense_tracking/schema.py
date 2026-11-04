@@ -1,0 +1,182 @@
+"""The data model: what the classifier returns and what lands in the sheet.
+
+The models in the "classifier output" section are sent to OpenAI as a strict
+JSON schema, which constrains what the model may answer. Strict mode requires
+every field to be present, so optional values are typed `X | None` rather than
+given a default, and it rejects numeric bounds and string formats, so dates
+arrive as plain strings and are parsed here instead.
+"""
+
+from datetime import date, datetime
+from enum import StrEnum
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from .categories import Category1, Category2, is_allowed_pair
+
+# --------------------------------------------------------------------------- #
+# Enumerations
+# --------------------------------------------------------------------------- #
+
+
+class MessageKind(StrEnum):
+    """Does this message document an expense?"""
+
+    EXPENSE = "expense"
+    NOT_EXPENSE = "not_expense"
+    INCONCLUSIVE = "inconclusive"
+
+
+class DocumentType(StrEnum):
+    """What the photo shows. A bill is what we owe, a receipt is what we paid."""
+
+    BILL = "bill"
+    TRANSFER_RECEIPT = "transfer_receipt"
+    BILL_AND_RECEIPT = "bill_and_receipt"
+    NONE = "none"
+
+
+class PaymentMethod(StrEnum):
+    BANK_TRANSFER = "Bank Transfer"
+    CASH = "Cash"
+    CARD = "Card"
+    E_WALLET = "E-Wallet"
+    UNKNOWN = "Unknown"
+
+
+class Currency(StrEnum):
+    IDR = "IDR"
+    EUR = "EUR"
+    USD = "USD"
+
+
+class DocStatus(StrEnum):
+    """Which evidence we hold for an expense, so gaps are visible in the sheet."""
+
+    BILL_ONLY = "bill only"
+    TRANSFER_ONLY = "transfer only"
+    BILL_AND_TRANSFER = "bill and transfer"
+
+
+class ReviewStatus(StrEnum):
+    AUTO_CONFIRMED = "auto confirmed"
+    NEEDS_REVIEW = "needs review"
+    HUMAN_CONFIRMED = "human confirmed"
+    REJECTED = "rejected"
+
+
+class Action(StrEnum):
+    """What the bot did with a message, recorded for every message received."""
+
+    CREATED_EXPENSE = "created expense"
+    ENRICHED_EXPENSE = "enriched expense"
+    IGNORED = "ignored"
+    ASKED_HUMAN = "asked human"
+    DUPLICATE_MESSAGE = "duplicate message"
+
+
+# --------------------------------------------------------------------------- #
+# Amounts
+# --------------------------------------------------------------------------- #
+
+IDR_PER_K = 1000
+
+
+def round_up_to_k_idr(amount_idr: int) -> int:
+    """Convert rupiah to the sheet's k IDR unit, always rounding up.
+
+    102_500 IDR becomes 103 k IDR. The classifier reads the exact rupiah off the
+    document and this does the arithmetic, so the model never has to divide.
+    """
+    if amount_idr < 0:
+        raise ValueError(f"amount_idr must not be negative, got {amount_idr}")
+    return -(-amount_idr // IDR_PER_K)
+
+
+# --------------------------------------------------------------------------- #
+# Classifier output
+# --------------------------------------------------------------------------- #
+
+
+class ExtractedExpense(BaseModel):
+    """The expense fields read off a bill or transfer receipt."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    document_date: str | None = Field(
+        description="The date printed on the document as YYYY-MM-DD, or null if unreadable."
+    )
+    category_1: Category1
+    category_2: Category2
+    description: str = Field(
+        description="What was bought, in a few words. Never a category name or an amount."
+    )
+    recipient: str | None = Field(
+        description="Who was paid, exactly as printed. Bank receipts truncate names; "
+        "copy what is shown rather than guessing the full name."
+    )
+    currency: Currency
+    amount: float = Field(
+        description="The total printed on the document, in `currency`, with no thousands "
+        "separators. For IDR give whole rupiah, so 102.500 is 102500."
+    )
+    payment_method: PaymentMethod
+    transfer_txn_id: str | None = Field(
+        description="The transaction or reference number on a transfer receipt, which "
+        "identifies the payment uniquely. Null for bills."
+    )
+
+    @field_validator("document_date")
+    @classmethod
+    def _check_date(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        try:
+            datetime.strptime(value, "%Y-%m-%d")
+        except ValueError as exc:
+            raise ValueError(f"document_date must be YYYY-MM-DD, got {value!r}") from exc
+        return value
+
+    @model_validator(mode="after")
+    def _check_pair(self) -> "ExtractedExpense":
+        if not is_allowed_pair(self.category_1, self.category_2):
+            raise ValueError(f"{self.category_2!r} is not a sub-category of {self.category_1!r}")
+        return self
+
+    @property
+    def parsed_date(self) -> date | None:
+        if self.document_date is None:
+            return None
+        return datetime.strptime(self.document_date, "%Y-%m-%d").date()
+
+    @property
+    def amount_idr(self) -> int | None:
+        """Exact rupiah, or None when the document is in another currency."""
+        if self.currency is not Currency.IDR:
+            return None
+        return round(self.amount)
+
+
+class Classification(BaseModel):
+    """The classifier's verdict on one Telegram message."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: MessageKind
+    document_type: DocumentType
+    confidence: float = Field(description="How certain the verdict is, from 0.0 to 1.0.")
+    note: str = Field(description="One short sentence explaining the verdict.")
+    expense: ExtractedExpense | None = Field(
+        description="The extracted fields when kind is 'expense', otherwise null."
+    )
+
+    @field_validator("confidence")
+    @classmethod
+    def _clamp(cls, value: float) -> float:
+        return min(1.0, max(0.0, value))
+
+    @model_validator(mode="after")
+    def _expense_present_when_claimed(self) -> "Classification":
+        if self.kind is MessageKind.EXPENSE and self.expense is None:
+            raise ValueError("kind is 'expense' but no expense was extracted")
+        return self
