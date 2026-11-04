@@ -14,6 +14,7 @@ from hari_lari_expense_tracking.schema import (
     MessageKind,
     PaymentMethod,
 )
+from hari_lari_expense_tracking.telegram import Message
 
 GROUP_CHAT_ID = -1002223334445
 OWNER_CHAT_ID = 777001
@@ -41,15 +42,18 @@ def make_result(
     expense: ExtractedExpense | None = None,
     note: str = "A bank transfer receipt with a legible total.",
     cost_tokens: tuple[int, int] = (1700, 450),
+    document_type: DocumentType | None = None,
 ) -> ClassificationResult:
     if kind is MessageKind.EXPENSE and expense is None:
         expense = make_expense()
+    if document_type is None:
+        document_type = (
+            DocumentType.TRANSFER_RECEIPT if kind is MessageKind.EXPENSE else DocumentType.NONE
+        )
     return ClassificationResult(
         classification=Classification(
             kind=kind,
-            document_type=(
-                DocumentType.TRANSFER_RECEIPT if kind is MessageKind.EXPENSE else DocumentType.NONE
-            ),
+            document_type=document_type,
             confidence=confidence,
             note=note,
             expense=expense,
@@ -115,14 +119,35 @@ class FakeTelegram:
         self.photo_bytes = photo_bytes
         self.downloaded: list[str] = []
         self.sent: list[tuple[int, str]] = []
+        self.replies_to: list[int | None] = []
+        self._next_message_id = 500
 
     async def download_photo(self, file_id: str) -> bytes:
         self.downloaded.append(file_id)
         return self.photo_bytes
 
-    async def send_message(self, chat_id: int, text: str, reply_to_message_id=None):
+    async def send_message(self, chat_id: int, text: str, reply_to_message_id=None) -> Message:
+        """Returns the sent message, as the Bot API does.
+
+        Its id is what an answer replies to, so a double that returned nothing
+        would hide the whole reply path.
+        """
         self.sent.append((chat_id, text))
-        return None
+        self.replies_to.append(reply_to_message_id)
+        self._next_message_id += 1
+        return Message(
+            message_id=self._next_message_id,
+            date=0,
+            chat={"id": chat_id},
+            text=text,
+        )
+
+    @property
+    def last_question_id(self) -> int:
+        return self._next_message_id
+
+    def texts_to(self, chat_id: int) -> list[str]:
+        return [text for sent_to, text in self.sent if sent_to == chat_id]
 
 
 @pytest.fixture
@@ -139,6 +164,7 @@ def make_update(
     caption: str | None = None,
     with_photo: bool = False,
     from_bot: bool = False,
+    reply_to: int | None = None,
 ) -> dict:
     """A Telegram update shaped the way the real API sends one."""
     message: dict = {
@@ -164,4 +190,12 @@ def make_update(
             {"file_id": "small", "file_unique_id": "uq1", "width": 90, "height": 120},
             {"file_id": "large", "file_unique_id": "uq1", "width": 1280, "height": 1706},
         ]
+    if reply_to is not None:
+        # Telegram does not nest this any further, which is the reason the
+        # bot has to remember which message each question was asked as.
+        message["reply_to_message"] = {
+            "message_id": reply_to,
+            "date": 1793773800,
+            "chat": {"id": chat_id, "type": "supergroup"},
+        }
     return {"update_id": update_id, "message": message}

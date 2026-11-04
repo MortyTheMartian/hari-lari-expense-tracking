@@ -31,7 +31,7 @@ from .store import (
     JsonlMessageLog,
     MessageLog,
     MessageRecord,
-    is_recent_question,
+    latest_open_questions,
 )
 from .telegram import supports_permalinks
 
@@ -77,6 +77,7 @@ MESSAGE_LOG_COLUMNS = [
     "kind",
     "confidence",
     "expense_id",
+    "question_message_id",
     "message_url",
     "model",
     "input_tokens",
@@ -212,7 +213,31 @@ class SheetsWorkbook:
             worksheet.update(range_name="A1", values=[MESSAGE_LOG_COLUMNS])
             worksheet.freeze(rows=1)
             created.append(MESSAGE_LOG_TAB)
+        else:
+            created += self._refresh_log_headers()
         return created
+
+    def _refresh_log_headers(self) -> list[str]:
+        """Bring an empty log's headers up to date with the columns in use.
+
+        This tab belongs to the service rather than to anyone's bookkeeping, so
+        while it holds nothing the headers can simply be rewritten. Once there
+        are rows in it, a mismatch is a migration and not something to do
+        silently, so it is reported instead.
+        """
+        worksheet = self._tab(MESSAGE_LOG_TAB)
+        if worksheet.row_values(1) == MESSAGE_LOG_COLUMNS:
+            return []
+        if len(worksheet.get_all_values()) > 1:
+            raise ValueError(
+                f"{MESSAGE_LOG_TAB} has rows under different headers. Expected "
+                f"{', '.join(MESSAGE_LOG_COLUMNS)}"
+            )
+        if worksheet.col_count < len(MESSAGE_LOG_COLUMNS):
+            worksheet.add_cols(len(MESSAGE_LOG_COLUMNS) - worksheet.col_count)
+        worksheet.update(range_name="A1", values=[MESSAGE_LOG_COLUMNS])
+        worksheet.freeze(rows=1)
+        return [f"{MESSAGE_LOG_TAB} (headers refreshed)"]
 
     def _tab(self, title: str) -> gspread.Worksheet:
         return self._spreadsheet.worksheet(title)
@@ -327,19 +352,28 @@ class SheetsWorkbook:
             return None
         return decoded if isinstance(decoded, dict) else None
 
-    def _open_questions(self, since: datetime) -> list[MessageRecord]:
-        rows = self._tab(MESSAGE_LOG_TAB).get_all_values()[1:]
-        questions = []
-        for values in rows:
+    def _read_log(self) -> list[MessageRecord]:
+        records = []
+        for values in self._tab(MESSAGE_LOG_TAB).get_all_values()[1:]:
             row = dict(zip(MESSAGE_LOG_COLUMNS, values, strict=False))
             row["classification"] = self._decode_classification(row.get("classification"))
+            # Blanks are what an unset number looks like in a cell, and they
+            # are not what the model means by "absent".
+            row = {key: value for key, value in row.items() if value != ""}
             try:
-                record = MessageRecord.model_validate(row)
+                records.append(MessageRecord.model_validate(row))
             except ValidationError:
                 continue
-            if is_recent_question(record, since):
-                questions.append(record)
-        return questions
+        return records
+
+    def _open_questions(self, since: datetime) -> list[MessageRecord]:
+        return latest_open_questions(self._read_log(), since)
+
+    def _question_asked_as(self, chat_id: int, question_message_id: int) -> MessageRecord | None:
+        for record in reversed(self._read_log()):
+            if record.chat_id == chat_id and record.question_message_id == question_message_id:
+                return record
+        return None
 
 
 class SheetsExpenseStore:
@@ -372,6 +406,13 @@ class SheetsMessageLog:
 
     async def open_questions(self, since: datetime) -> list[MessageRecord]:
         return await asyncio.to_thread(self._workbook._open_questions, since)
+
+    async def question_asked_as(
+        self, chat_id: int, question_message_id: int
+    ) -> MessageRecord | None:
+        return await asyncio.to_thread(
+            self._workbook._question_asked_as, chat_id, question_message_id
+        )
 
 
 def service_account_email(settings: Settings) -> str | None:

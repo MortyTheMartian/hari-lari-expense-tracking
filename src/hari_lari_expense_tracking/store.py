@@ -11,6 +11,7 @@ service. Awaiting a local file write costs nothing and keeps one interface.
 """
 
 import json
+from collections.abc import Iterable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Protocol
@@ -36,6 +37,11 @@ class MessageRecord(BaseModel):
     photo_path: str | None = None
     message_url: str | None = None
     expense_id: str | None = None
+
+    # The id of the bot's own question in the group, which is what an answer
+    # replies to. Telegram hands back only one level of reply, so without this
+    # there is no way from "someone replied to that" to the receipt it was about.
+    question_message_id: int | None = None
 
     # The verdict, kept so a prompt change can be replayed against real history
     # instead of being judged by impression.
@@ -83,6 +89,10 @@ class MessageLog(Protocol):
 
     async def open_questions(self, since: datetime) -> list[MessageRecord]: ...
 
+    async def question_asked_as(
+        self, chat_id: int, question_message_id: int
+    ) -> MessageRecord | None: ...
+
 
 class ExpenseStore(Protocol):
     async def load_expenses(self) -> list[ExpenseRecord]: ...
@@ -94,6 +104,20 @@ class ExpenseStore(Protocol):
 
 def is_recent_question(record: MessageRecord, since: datetime) -> bool:
     return record.is_open_question and record.received_at >= since
+
+
+def latest_open_questions(records: Iterable[MessageRecord], since: datetime) -> list[MessageRecord]:
+    """Questions still waiting, counting only the last word on each receipt.
+
+    The log is append-only, so answering a question leaves the record that
+    asked it in place. Only the newest record for a message says what is
+    currently true of it, and ignoring that would offer the same question
+    forever after it had been settled.
+    """
+    newest: dict[tuple[int, int], MessageRecord] = {}
+    for record in records:
+        newest[record.key] = record
+    return [record for record in newest.values() if is_recent_question(record, since)]
 
 
 class JsonlMessageLog:
@@ -135,7 +159,21 @@ class JsonlMessageLog:
         self._seen.add(record.key)
 
     async def open_questions(self, since: datetime) -> list[MessageRecord]:
-        return [record for record in self._records() if is_recent_question(record, since)]
+        return latest_open_questions(self._records(), since)
+
+    async def question_asked_as(
+        self, chat_id: int, question_message_id: int
+    ) -> MessageRecord | None:
+        """The receipt a question was about, found from the question itself.
+
+        Latest first: a question re-asked after an unusable answer leaves more
+        than one record pointing at the same receipt, and the newest is the one
+        carrying the current reading.
+        """
+        for record in reversed(self._records()):
+            if record.chat_id == chat_id and record.question_message_id == question_message_id:
+                return record
+        return None
 
     def _records(self) -> list[MessageRecord]:
         if not self._path.exists():

@@ -9,7 +9,7 @@ from hari_lari_expense_tracking.schema import Action, MessageKind
 from hari_lari_expense_tracking.store import JsonlMessageLog
 from hari_lari_expense_tracking.telegram import Update
 
-from .conftest import OWNER_CHAT_ID, FakeClassifier, make_result, make_update
+from .conftest import GROUP_CHAT_ID, FakeClassifier, make_result, make_update
 
 
 def build(telegram, settings, classifier):
@@ -68,7 +68,13 @@ async def test_a_photo_that_is_not_an_expense_is_recorded_and_dropped(telegram, 
     assert logged(settings)[0]["kind"] == MessageKind.NOT_EXPENSE.value
 
 
-async def test_an_inconclusive_verdict_asks_the_owner(telegram, settings):
+async def test_an_inconclusive_verdict_asks_in_the_group_under_the_photo(telegram, settings):
+    """The photos are in the group, so that is where a question can be looked at.
+
+    A direct message would mean scrolling back to the group to see what was
+    being asked about, and the answer is usually a figure only visible on the
+    receipt itself.
+    """
     classifier = FakeClassifier(
         make_result(kind=MessageKind.INCONCLUSIVE, note="The total is cut off.", expense=None)
     )
@@ -79,8 +85,21 @@ async def test_an_inconclusive_verdict_asks_the_owner(telegram, settings):
     assert outcome.action is Action.ASKED_HUMAN
     assert len(telegram.sent) == 1
     chat_id, text = telegram.sent[0]
-    assert chat_id == OWNER_CHAT_ID
+    assert chat_id == GROUP_CHAT_ID, "asked where the receipts are"
+    assert telegram.replies_to == [100], "threaded under the photo it is about"
     assert "The total is cut off." in text
+
+
+async def test_the_question_is_remembered_by_the_message_it_was_asked_as(telegram, settings):
+    """Telegram gives only one level of reply, so the link has to be stored."""
+    classifier = FakeClassifier(
+        make_result(kind=MessageKind.INCONCLUSIVE, note="unreadable", expense=None)
+    )
+    pipeline = build(telegram, settings, classifier)
+
+    await handle(pipeline, with_photo=True)
+
+    assert logged(settings)[0]["question_message_id"] == telegram.last_question_id
 
 
 async def test_an_expense_below_the_confidence_threshold_asks_rather_than_writes(

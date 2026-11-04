@@ -1,0 +1,225 @@
+"""Answering a question by replying to it in the group.
+
+The questions are asked under the receipt, so an answer is a reply in the same
+thread. Anyone in the group may give one, because whoever bought the thing
+knows what it cost, and waiting for the owner is what leaves a batch open.
+
+The case worth protecting is the batch: five bills and one transfer, with one
+bill too creased to read. The transfer is held back as a question, and the
+total typed in reply has to close the whole batch rather than just the bill it
+was about.
+"""
+
+import json
+
+import pytest
+
+from hari_lari_expense_tracking.pipeline import ExpensePipeline
+from hari_lari_expense_tracking.schema import Action, DocumentType, MessageKind
+from hari_lari_expense_tracking.store import JsonlExpenseStore, JsonlMessageLog
+from hari_lari_expense_tracking.telegram import Update
+
+from .conftest import GROUP_CHAT_ID, OWNER_CHAT_ID, FakeClassifier, make_expense, make_result
+
+
+@pytest.fixture
+def stores(settings):
+    return (
+        JsonlMessageLog(settings.data_dir / "log.jsonl"),
+        JsonlExpenseStore(settings.data_dir / "expenses.jsonl"),
+    )
+
+
+def build(telegram, settings, stores, classifier) -> ExpensePipeline:
+    messages, expenses = stores
+    return ExpensePipeline(
+        telegram=telegram,
+        message_log=messages,
+        settings=settings,
+        classifier=classifier,
+        expenses=expenses,
+    )
+
+
+async def send(pipeline, **kwargs):
+    from .conftest import make_update
+
+    return await pipeline.handle(Update.model_validate(make_update(**kwargs)))
+
+
+def rows(settings) -> list[dict]:
+    path = settings.data_dir / "expenses.jsonl"
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+
+async def ask_about_an_unreadable_bill(telegram, settings, stores):
+    """A bill whose total nobody could read, so it becomes a question."""
+    unreadable = make_result(
+        kind=MessageKind.INCONCLUSIVE,
+        document_type=DocumentType.BILL,
+        note="A seller's invoice marked Lunas; the total is faint.",
+        expense=make_expense(amount=0.0, recipient="UNKNOWN", transfer_txn_id=None),
+        confidence=0.4,
+    )
+    pipeline = build(telegram, settings, stores, FakeClassifier(unreadable))
+    outcome = await send(pipeline, message_id=7, with_photo=True)
+    assert outcome.action is Action.ASKED_HUMAN
+    return pipeline
+
+
+async def test_a_total_typed_in_reply_files_the_row(telegram, settings, stores):
+    pipeline = await ask_about_an_unreadable_bill(telegram, settings, stores)
+
+    outcome = await send(pipeline, message_id=8, text="260000", reply_to=telegram.last_question_id)
+
+    assert outcome.action is Action.CREATED_EXPENSE
+    assert [row["amount_k_idr"] for row in rows(settings)] == [260]
+
+
+async def test_the_row_belongs_to_the_receipt_not_to_the_reply(telegram, settings, stores):
+    """The photo is the evidence, so the link has to point at the photo."""
+    pipeline = await ask_about_an_unreadable_bill(telegram, settings, stores)
+
+    await send(pipeline, message_id=8, text="260k", reply_to=telegram.last_question_id)
+
+    [row] = rows(settings)
+    assert row["bill_photo_url"].endswith("/7"), "the receipt, not the message answering it"
+
+
+async def test_an_answer_is_confirmed_in_the_group(telegram, settings, stores):
+    pipeline = await ask_about_an_unreadable_bill(telegram, settings, stores)
+
+    await send(pipeline, message_id=8, text="260000", reply_to=telegram.last_question_id)
+
+    assert any("Done:" in text for text in telegram.texts_to(GROUP_CHAT_ID))
+
+
+async def test_the_owner_is_told_what_was_answered_and_by_whom(telegram, settings, stores):
+    """Anyone may answer, so the owner asked to be told when someone does."""
+    pipeline = await ask_about_an_unreadable_bill(telegram, settings, stores)
+
+    await send(pipeline, message_id=8, text="260000", reply_to=telegram.last_question_id)
+
+    [notice] = telegram.texts_to(OWNER_CHAT_ID)
+    assert "@ray" in notice, "who answered"
+    assert "260000" in notice, "what they said"
+    assert "the total is faint" in notice.lower(), "which photo it was about"
+
+
+async def test_an_unusable_answer_is_queried_rather_than_guessed(telegram, settings, stores):
+    """ "260" could be 260 rupiah or 260 thousand, so it is sent back."""
+    pipeline = await ask_about_an_unreadable_bill(telegram, settings, stores)
+
+    outcome = await send(pipeline, message_id=8, text="260", reply_to=telegram.last_question_id)
+
+    assert outcome.action is Action.IGNORED
+    assert rows(settings) == []
+    assert any("260000 or 260k" in text for text in telegram.texts_to(GROUP_CHAT_ID))
+
+
+async def test_a_refusal_keeps_it_out_of_the_books(telegram, settings, stores):
+    pipeline = await ask_about_an_unreadable_bill(telegram, settings, stores)
+
+    outcome = await send(pipeline, message_id=8, text="no", reply_to=telegram.last_question_id)
+
+    assert outcome.action is Action.IGNORED
+    assert rows(settings) == []
+
+
+async def test_ok_accepts_the_reading_without_asking_matching_again(telegram, settings, stores):
+    """A person has looked at it, so the same doubt is not raised twice."""
+    doubtful = make_result(confidence=0.4, note="A legible bill I was unsure about.")
+    pipeline = build(telegram, settings, stores, FakeClassifier(doubtful))
+    await send(pipeline, message_id=7, with_photo=True)
+
+    outcome = await send(pipeline, message_id=8, text="ok", reply_to=telegram.last_question_id)
+
+    assert outcome.action is Action.CREATED_EXPENSE
+    assert len(rows(settings)) == 1
+
+
+async def test_one_total_closes_the_whole_batch(telegram, settings, stores):
+    """The night of 4 November 2026, as it should have gone.
+
+    Four legible bills, one creased invoice nobody could read, and a transfer
+    of 979,712 reimbursing all five. The transfer is held back as a question
+    because the bills it can see only come to 722 k. Typing the missing total
+    files that bill and then lets the transfer settle all five, so the month
+    carries 982 k of bills rather than those plus the transfer again.
+    """
+    messages, expenses = stores
+    legible = [(136_000, "DAPUR PRIMA"), (99_000, "TOKO 39"), (107_000, "BINTANG")]
+    pipeline = build(telegram, settings, stores, FakeClassifier(make_result()))
+
+    for index, (amount, vendor) in enumerate(legible, start=1):
+        pipeline._classify = FakeClassifier(
+            make_result(
+                document_type=DocumentType.BILL,
+                expense=make_expense(amount=amount, recipient=vendor, transfer_txn_id=None),
+            )
+        )
+        await send(pipeline, message_id=index, with_photo=True)
+    pipeline._classify = FakeClassifier(
+        make_result(
+            document_type=DocumentType.BILL,
+            expense=make_expense(amount=379_279, recipient="BINTANG UBUD", transfer_txn_id=None),
+        )
+    )
+    await send(pipeline, message_id=4, with_photo=True)
+    assert len(rows(settings)) == 4, "the four legible bills"
+
+    # The creased one: a reading too poor to file.
+    pipeline._classify = FakeClassifier(
+        make_result(
+            kind=MessageKind.INCONCLUSIVE,
+            document_type=DocumentType.BILL,
+            note="A seller's invoice marked Lunas; the total is faint.",
+            expense=make_expense(amount=0.0, recipient="UNKNOWN", transfer_txn_id=None),
+            confidence=0.4,
+        )
+    )
+    await send(pipeline, message_id=5, with_photo=True)
+    bill_question = telegram.last_question_id
+
+    # The transfer, which overshoots every bill on file.
+    pipeline._classify = FakeClassifier(
+        make_result(
+            document_type=DocumentType.TRANSFER_RECEIPT,
+            expense=make_expense(
+                amount=979_712, recipient="PUTRA NOMINAL", transfer_txn_id="TRF-170182"
+            ),
+        )
+    )
+    transfer = await send(pipeline, message_id=6, with_photo=True)
+    assert transfer.action is Action.ASKED_HUMAN, "held back rather than double counted"
+    assert len(rows(settings)) == 4, "no fifth row for the transfer"
+
+    outcome = await send(pipeline, message_id=7, text="260000", reply_to=bill_question)
+
+    assert outcome.action is Action.CREATED_EXPENSE
+    filed = rows(settings)
+    assert len(filed) == 5, "five bills, and the transfer still not a row of its own"
+    assert sum(row["amount_k_idr"] for row in filed) == 982
+    assert all(row["transfer_sent"] for row in filed), "the transfer settled every one of them"
+
+
+async def test_a_reply_to_something_that_was_never_a_question_is_ignored(
+    telegram, settings, stores
+):
+    pipeline = build(telegram, settings, stores, FakeClassifier(make_result()))
+
+    outcome = await send(pipeline, message_id=8, text="260000", reply_to=999)
+
+    assert outcome.action is Action.IGNORED
+    assert rows(settings) == []
+
+
+async def test_ordinary_chatter_is_still_ignored(telegram, settings, stores):
+    """A reply to a person, not to a question, is not an answer."""
+    pipeline = build(telegram, settings, stores, FakeClassifier(make_result()))
+
+    outcome = await send(pipeline, message_id=8, text="thanks!", reply_to=999)
+
+    assert outcome.action is Action.IGNORED

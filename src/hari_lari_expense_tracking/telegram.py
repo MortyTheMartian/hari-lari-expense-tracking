@@ -67,6 +67,12 @@ class Message(_Incoming):
     photo: list[PhotoSize] = Field(default_factory=list)
     media_group_id: str | None = None
 
+    # How an answer arrives: the question is asked in the group as a reply to
+    # the receipt, so answering it is a reply to the question. Telegram does
+    # not nest this any further, which is why the question's own id has to be
+    # remembered rather than followed back through the chain.
+    reply_to_message: "Message | None" = None
+
     # Set on the service messages Telegram sends when a basic group becomes a
     # supergroup. The chat id changes, so the configured one goes stale and the
     # bot would otherwise go quietly deaf.
@@ -91,6 +97,10 @@ class Message(_Incoming):
     def body(self) -> str:
         """The caption of a photo, or the text of a plain message."""
         return (self.caption or self.text or "").strip()
+
+    @property
+    def sender_label(self) -> str:
+        return self.sender.label if self.sender else ""
 
     @property
     def migration(self) -> tuple[int, int] | None:

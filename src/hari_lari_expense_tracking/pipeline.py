@@ -12,16 +12,26 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from pydantic import ValidationError
+
 from .classifier import ClassificationResult
 from .config import Settings
 from .expenses import build_expense, merge_evidence, settle_with_transfer
 from .matching import Match, MatchKind, find_match
 from .pricing import Usage
 from .recipients import RecipientBook
-from .schema import LOCAL_TZ, Action, Classification, ExpenseRecord, MessageKind
+from .replies import Answer, Reply, parse_reply, what_went_wrong
+from .schema import (
+    LOCAL_TZ,
+    Action,
+    Classification,
+    Currency,
+    ExpenseRecord,
+    MessageKind,
+)
 from .sheets import telegram_message_url
 from .store import ExpenseStore, MessageLog, MessageRecord
-from .telegram import Message, TelegramClient, Update
+from .telegram import Chat, Message, TelegramClient, Update
 
 log = logging.getLogger(__name__)
 
@@ -50,6 +60,74 @@ def _what_to_reply(verdict: Classification, match: Match | None = None) -> str:
     if expense is None or expense.amount <= 0:
         return "Reply with the total in IDR, or 'no' if this is not an expense."
     return "Reply 'ok' to file it as read, or with the correct total in IDR."
+
+
+def _stored_verdict(asked: MessageRecord) -> Classification | None:
+    """The reading kept with the question, so an answer costs no tokens.
+
+    The whole classification is logged, which means a correction is a matter of
+    replacing one field and running the rest of the pipeline again rather than
+    showing the photo to the model a second time.
+    """
+    if not asked.classification:
+        return None
+    try:
+        return Classification.model_validate(asked.classification)
+    except ValidationError:
+        log.warning("the reading stored for message %s no longer parses", asked.message_id)
+        return None
+
+
+def _apply(verdict: Classification, reply: Reply) -> Classification:
+    """A person's correction over the top of what the model read."""
+    expense = verdict.expense
+    if reply.answer is Answer.AMOUNT and expense is not None:
+        # The currency goes with the amount: a total typed into the group is
+        # rupiah, whatever the model thought it was looking at.
+        expense = expense.model_copy(
+            update={"amount": float(reply.amount_idr or 0), "currency": Currency.IDR}
+        )
+    return verdict.model_copy(
+        update={
+            "expense": expense,
+            "kind": MessageKind.EXPENSE,
+            "confidence": 1.0,
+            "note": f"{verdict.note} Corrected in the group: {reply.said}.",
+        }
+    )
+
+
+def _message_from(record: MessageRecord) -> Message:
+    """The receipt a question was about, rebuilt from the log.
+
+    An answer arrives as its own message, but the row belongs to the photo, so
+    that is the message the rest of the pipeline has to see.
+    """
+    return Message(
+        message_id=record.message_id,
+        date=int(record.received_at.timestamp()),
+        chat=Chat(id=record.chat_id),
+        caption=record.body,
+    )
+
+
+def _confirmation(outcome: "Outcome", settled: list[str]) -> str:
+    """Said back in the group, so an answer is visibly acted on."""
+    lines = [f"Done: {outcome.detail}"]
+    if settled:
+        lines += ["", "That also closed:"]
+        lines += [f"  {detail}" for detail in settled]
+    return "\n".join(lines)
+
+
+def _answer_notice(message: Message, asked: MessageRecord, outcome: str) -> str:
+    """The copy the owner asked for: what was answered, and by whom."""
+    return (
+        f"{message.sender_label or 'Someone'} answered a question in the group.\n\n"
+        f"About  : {asked.summary}\n"
+        f"Said   : {message.body}\n"
+        f"Result : {outcome}"
+    )
 
 
 def _evidence_held(expense: ExpenseRecord) -> str:
@@ -114,6 +192,14 @@ class ExpensePipeline:
             return Outcome(
                 Action.DUPLICATE_MESSAGE, f"message {message.message_id} already handled"
             )
+
+        # An answer to a question comes in as a reply, carries no photo, and
+        # would otherwise be dropped as chatter. Checked before the photo test
+        # for that reason, and before the classifier because replaying a
+        # stored reading costs nothing.
+        answered = await self._answer_to_a_question(message)
+        if answered is not None:
+            return await self._act_on_answer(message, answered)
 
         if not self._is_candidate(message):
             return await self._remember(message, Action.IGNORED, "no photo and no /expense command")
@@ -280,15 +366,14 @@ class ExpensePipeline:
         match: Match | None = None,
         message_url: str | None = None,
     ) -> Outcome:
-        owner = self._settings.telegram_owner_chat_id
-        if owner is not None:
-            pending = await self._recent_questions(message)
-            try:
-                await self._telegram.send_message(
-                    owner, self._question(message, result, why, match, pending)
-                )
-            except Exception:
-                log.exception("could not reach the owner about message %s", message.message_id)
+        pending = await self._recent_questions(message)
+        text = self._question(message, result, why, match, pending)
+
+        # Asked in the group, as a reply to the receipt itself. The photos are
+        # here, so this is where the question can actually be looked at and
+        # answered; a direct message would mean scrolling back to the group to
+        # see what it was about.
+        question_message_id = await self._say_in_group(message, text)
         return await self._remember(
             message,
             Action.ASKED_HUMAN,
@@ -296,7 +381,148 @@ class ExpensePipeline:
             photo_path,
             result=result,
             message_url=message_url,
+            question_message_id=question_message_id,
         )
+
+    async def _say_in_group(self, message: Message, text: str) -> int | None:
+        """The id of the question, which is what an answer will reply to."""
+        try:
+            sent = await self._telegram.send_message(
+                message.chat.id, text, reply_to_message_id=message.message_id
+            )
+        except Exception:
+            log.exception("could not ask the group about message %s", message.message_id)
+            return None
+        return sent.message_id
+
+    async def _tell_owner(self, text: str) -> None:
+        """A quiet copy for the owner, who asked to be told what was answered."""
+        owner = self._settings.telegram_owner_chat_id
+        if owner is None:
+            return
+        try:
+            await self._telegram.send_message(owner, text)
+        except Exception:
+            log.exception("could not send the owner a copy")
+
+    # ----------------------------------------------------------------- #
+    # Answers
+    # ----------------------------------------------------------------- #
+
+    async def _answer_to_a_question(self, message: Message) -> MessageRecord | None:
+        """The receipt a reply is answering about, if it is answering one."""
+        replied_to = message.reply_to_message
+        if replied_to is None or not message.body:
+            return None
+        return await self._log.question_asked_as(message.chat.id, replied_to.message_id)
+
+    async def _act_on_answer(self, message: Message, asked: MessageRecord) -> Outcome:
+        """Apply what a person said to the photo the question was about.
+
+        Anyone in the group may answer, because whoever bought the thing knows
+        what it cost, and waiting for the owner is what leaves a batch open.
+        The owner is told afterwards instead.
+        """
+        reply = parse_reply(message.body)
+        if not reply.is_usable:
+            await self._say_in_group(message, what_went_wrong(reply))
+            return await self._remember(
+                message, Action.IGNORED, f"could not use the answer {message.body!r}"
+            )
+
+        verdict = _stored_verdict(asked)
+        if verdict is None or verdict.expense is None:
+            await self._say_in_group(
+                message, "I no longer have what I read off that photo, so please send it again."
+            )
+            return await self._remember(
+                message, Action.IGNORED, "the question has no reading left to correct"
+            )
+
+        if reply.answer is Answer.REJECT:
+            await self._say_in_group(message, "Right, leaving it out of the books.")
+            await self._tell_owner(_answer_notice(message, asked, "not an expense"))
+            return await self._remember(
+                message, Action.IGNORED, f"{message.sender_label} says this is not an expense"
+            )
+
+        corrected = ClassificationResult(
+            _apply(verdict, reply), Usage(self._model_name(), 0, 0, 0, 0)
+        )
+        receipt = _message_from(asked)
+
+        if reply.answer in (Answer.CONFIRM, Answer.ALONE):
+            # The person has looked at it and said file it, so matching is not
+            # asked again: it would only raise the same doubt a second time.
+            outcome = await self._create_regardless(receipt, corrected, asked.photo_path)
+        else:
+            outcome = await self._file_expense(receipt, corrected, asked.photo_path)
+
+        settled = await self._reconsider_open_questions(receipt)
+        await self._say_in_group(message, _confirmation(outcome, settled))
+        await self._tell_owner(_answer_notice(message, asked, outcome.detail))
+        return outcome
+
+    async def _create_regardless(
+        self, receipt: Message, result: ClassificationResult, photo_path: str | None
+    ) -> Outcome:
+        """File a row without asking matching again, because a person said so."""
+        incoming = result.classification.expense
+        assert incoming is not None
+        url = telegram_message_url(receipt.chat.id, receipt.message_id)
+        created = build_expense(
+            incoming,
+            result.classification.document_type,
+            self._recipients,
+            message_url=url,
+            received_on=receipt.received_on,
+        )
+        await self._expenses.append_expense(created)
+        return await self._remember(
+            receipt,
+            Action.CREATED_EXPENSE,
+            f"filed as {created.expense_id} on a person's say-so",
+            photo_path,
+            result=result,
+            expense_id=created.expense_id,
+            message_url=url,
+        )
+
+    async def _reconsider_open_questions(self, answered: Message) -> list[str]:
+        """Run the other open questions again, now that a row has changed.
+
+        This is what closes a batch. The transfer was asked about because its
+        bills did not add up; once the missing bill has a total, the same
+        stored reading settles the whole batch, and replaying it costs nothing
+        because the reading was logged rather than re-read.
+        """
+        if self._expenses is None:
+            return []
+        since = datetime.now(UTC) - QUESTION_MEMORY
+        try:
+            pending = await self._log.open_questions(since)
+        except Exception:
+            log.exception("could not read back the open questions")
+            return []
+
+        settled: list[str] = []
+        for record in pending:
+            if record.message_id == answered.message_id:
+                continue
+            verdict = _stored_verdict(record)
+            if verdict is None or verdict.expense is None:
+                continue
+            outcome = await self._file_expense(
+                _message_from(record),
+                ClassificationResult(verdict, Usage(self._model_name(), 0, 0, 0, 0)),
+                record.photo_path,
+            )
+            if outcome.action in (Action.SETTLED_MANY, Action.ENRICHED_EXPENSE):
+                settled.append(outcome.detail)
+        return settled
+
+    def _model_name(self) -> str:
+        return self._settings.openai_model
 
     async def _recent_questions(self, message: Message) -> list[MessageRecord]:
         """Photos given up on lately, which a later question can refer back to.
@@ -404,11 +630,13 @@ class ExpensePipeline:
         result: ClassificationResult | None = None,
         expense_id: str | None = None,
         message_url: str | None = None,
+        question_message_id: int | None = None,
     ) -> Outcome:
         verdict: Classification | None = result.classification if result else None
         usage: Usage | None = result.usage if result else None
         await self._log.record(
             MessageRecord(
+                question_message_id=question_message_id,
                 chat_id=message.chat.id,
                 message_id=message.message_id,
                 sender=message.sender.label if message.sender else "",
