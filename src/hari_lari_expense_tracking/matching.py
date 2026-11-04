@@ -45,6 +45,14 @@ _TXN_NOISE = re.compile(r"[^A-Za-z0-9]+")
 MAX_BILLS_PER_TRANSFER = 6
 MAX_UNPAID_CONSIDERED = 16
 
+# When no combination of unpaid bills adds up to a transfer, the unpaid bills
+# nearby may still be most of what it paid for, with one bill unreadable or not
+# yet sent. Filing the transfer as its own expense then double-counts the whole
+# batch, so it is worth a question instead. Only when the bills account for at
+# least this much of the transfer: a transfer ten times the size of one stray
+# unpaid bill is simply unrelated, and asking about it is noise.
+BATCH_SHARE = 0.5
+
 
 class MatchKind(StrEnum):
     NEW = "new"
@@ -60,6 +68,12 @@ class Match:
     reason: str
     expense: ExpenseRecord | None = None
     candidates: list[ExpenseRecord] = field(default_factory=list)
+
+    # Set only when a transfer overshoots every unpaid bill near it, and it is
+    # what the question should actually ask for: the total of the bill nobody
+    # could read. Carried as a number rather than left in the reason text so
+    # that asking for it does not depend on matching a sentence.
+    missing_k: int | None = None
 
 
 def normalise_txn(txn_id: str | None) -> str:
@@ -153,7 +167,11 @@ def find_match(
     equal = [c for c in nearby if c.amount_k_idr == incoming_k]
 
     if document_type is DocumentType.TRANSFER_RECEIPT:
-        decision = _match_transfer(equal, agreeing) or _match_several_bills(incoming_k, nearby)
+        decision = (
+            _match_transfer(equal, agreeing)
+            or _match_several_bills(incoming_k, nearby)
+            or _transfer_overshoots_the_bills(incoming_k, nearby)
+        )
     elif document_type is DocumentType.BILL:
         decision = _match_bill(equal, agreeing)
     else:
@@ -194,11 +212,7 @@ def _match_several_bills(incoming_k: int, nearby: Sequence[ExpenseRecord]) -> Ma
     coincidental single amounts, which is why nothing is settled unless exactly
     one combination fits.
     """
-    unpaid = sorted(
-        (c for c in nearby if c.has_bill and not c.has_transfer),
-        key=lambda c: c.expense_date or date.min,
-        reverse=True,
-    )[:MAX_UNPAID_CONSIDERED]
+    unpaid = _unpaid(nearby)
     if len(unpaid) < 2:
         return None
 
@@ -233,6 +247,41 @@ def _match_several_bills(incoming_k: int, nearby: Sequence[ExpenseRecord]) -> Ma
         f"settles {len(chosen)} unpaid bills totalling {incoming_k} k IDR: "
         + ", ".join(c.expense_id for c in chosen),
         candidates=chosen,
+    )
+
+
+def _unpaid(nearby: Sequence[ExpenseRecord]) -> list[ExpenseRecord]:
+    return sorted(
+        (c for c in nearby if c.has_bill and not c.has_transfer),
+        key=lambda c: c.expense_date or date.min,
+        reverse=True,
+    )[:MAX_UNPAID_CONSIDERED]
+
+
+def _transfer_overshoots_the_bills(
+    incoming_k: int, nearby: Sequence[ExpenseRecord]
+) -> Match | None:
+    """A transfer worth more than every unpaid bill near it put together.
+
+    This is the shape a batch takes when one of its bills is missing, which is
+    what a creased invoice the classifier gave up on leaves behind. Four legible
+    bills came to 722 k against a transfer of 980 k, and with no combination
+    fitting, the transfer would have been filed as a 980 k expense of its own on
+    top of the four, overstating the month by the whole reimbursement.
+    """
+    unpaid = _unpaid(nearby)
+    if not unpaid:
+        return None
+    total = sum(c.amount_k_idr for c in unpaid)
+    if total >= incoming_k or total < incoming_k * BATCH_SHARE:
+        return None
+    return Match(
+        MatchKind.ASK,
+        f"this transfer of {incoming_k} k IDR is more than the {total} k IDR of all "
+        f"{len(unpaid)} unpaid bills near it, so {incoming_k - total} k IDR is "
+        "unaccounted for and one bill is probably missing or unreadable",
+        candidates=unpaid,
+        missing_k=incoming_k - total,
     )
 
 

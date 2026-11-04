@@ -9,6 +9,7 @@ message Telegram delivers twice never reaches it either.
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from .classifier import ClassificationResult
@@ -17,7 +18,7 @@ from .expenses import build_expense, merge_evidence, settle_with_transfer
 from .matching import Match, MatchKind, find_match
 from .pricing import Usage
 from .recipients import RecipientBook
-from .schema import Action, Classification, ExpenseRecord, MessageKind
+from .schema import LOCAL_TZ, Action, Classification, ExpenseRecord, MessageKind
 from .sheets import telegram_message_url
 from .store import ExpenseStore, MessageLog, MessageRecord
 from .telegram import Message, TelegramClient, Update
@@ -25,6 +26,30 @@ from .telegram import Message, TelegramClient, Update
 log = logging.getLogger(__name__)
 
 EXPENSE_COMMAND = "/expense"
+
+
+# How far back a question looks for other photos recently given up on. Long
+# enough to cover a batch being photographed one receipt at a time, short enough
+# that an unrelated question from the morning is not offered as the explanation.
+QUESTION_MEMORY = timedelta(minutes=30)
+
+
+def _what_to_reply(verdict: Classification, match: Match | None = None) -> str:
+    """What would actually unblock this, said in one line.
+
+    An amount nobody could read is the expensive case: one number settles both
+    the bill and the transfer that was waiting on it, so it is worth asking for
+    plainly rather than leaving a person to work out what is wanted.
+    """
+    if match is not None and match.missing_k is not None:
+        return (
+            f"Reply with the total of the missing bill in IDR (about "
+            f"{match.missing_k} k), or 'alone' to file this transfer as its own expense."
+        )
+    expense = verdict.expense
+    if expense is None or expense.amount <= 0:
+        return "Reply with the total in IDR, or 'no' if this is not an expense."
+    return "Reply 'ok' to file it as read, or with the correct total in IDR."
 
 
 def _evidence_held(expense: ExpenseRecord) -> str:
@@ -257,9 +282,10 @@ class ExpensePipeline:
     ) -> Outcome:
         owner = self._settings.telegram_owner_chat_id
         if owner is not None:
+            pending = await self._recent_questions(message)
             try:
                 await self._telegram.send_message(
-                    owner, self._question(message, result, why, match)
+                    owner, self._question(message, result, why, match, pending)
                 )
             except Exception:
                 log.exception("could not reach the owner about message %s", message.message_id)
@@ -272,12 +298,29 @@ class ExpensePipeline:
             message_url=message_url,
         )
 
+    async def _recent_questions(self, message: Message) -> list[MessageRecord]:
+        """Photos given up on lately, which a later question can refer back to.
+
+        A batch arrives over a minute or two, so the bill nobody could read is
+        already in the log by the time its transfer turns up. Mentioning it is
+        what makes the question answerable: the shortfall on the transfer and
+        the unreadable bill are almost always the same missing number.
+        """
+        since = datetime.now(UTC) - QUESTION_MEMORY
+        try:
+            pending = await self._log.open_questions(since)
+        except Exception:
+            log.exception("could not read back recent questions")
+            return []
+        return [record for record in pending if record.key != (message.chat.id, message.message_id)]
+
     def _question(
         self,
         message: Message,
         result: ClassificationResult,
         why: str,
         match: Match | None = None,
+        pending: list[MessageRecord] | None = None,
     ) -> str:
         """Everything needed to answer from a phone, without opening the sheet."""
         verdict = result.classification
@@ -299,14 +342,20 @@ class ExpensePipeline:
             ]
         if match is not None and match.candidates:
             lines += ["", "Already on file:"]
-            for candidate in match.candidates[:3]:
+            for candidate in match.candidates[:6]:
                 lines.append(
                     f"  {candidate.expense_id}  {candidate.expense_date or 'undated'}  "
                     f"{candidate.amount_k_idr} k IDR  {' / '.join(candidate.parties)}  "
                     f"({_evidence_held(candidate)})"
                 )
+        if pending:
+            lines += ["", "I also gave up on these recently, which may be the gap:"]
+            for record in pending[:3]:
+                when = record.received_at.astimezone(LOCAL_TZ).strftime("%H:%M")
+                lines.append(f"  {when}  {record.summary}")
         if message.body:
             lines += ["", f"The sender wrote: {message.body}"]
+        lines += ["", _what_to_reply(verdict, match)]
         return "\n".join(lines)
 
     def _is_watched_chat(self, message: Message) -> bool:

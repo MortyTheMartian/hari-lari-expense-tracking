@@ -54,11 +54,34 @@ class MessageRecord(BaseModel):
     def key(self) -> tuple[int, int]:
         return (self.chat_id, self.message_id)
 
+    @property
+    def summary(self) -> str:
+        """What the photo was, rather than why it was a problem.
+
+        A later question refers back to this, and "a construction invoice
+        marked Lunas, total faint" identifies the photo to a person, while
+        "confidence 0.58 is below 0.75" does not.
+        """
+        note = (self.classification or {}).get("note", "")
+        return note or self.detail
+
+    @property
+    def is_open_question(self) -> bool:
+        """A photo that was handed to a person and never became a row.
+
+        There is no way to answer yet, so every question counts as open. Once
+        replies exist, answering one will file or dismiss its expense and this
+        becomes the test of whether that happened.
+        """
+        return self.action is Action.ASKED_HUMAN and not self.expense_id
+
 
 class MessageLog(Protocol):
     async def seen(self, chat_id: int, message_id: int) -> bool: ...
 
     async def record(self, record: MessageRecord) -> None: ...
+
+    async def open_questions(self, since: datetime) -> list[MessageRecord]: ...
 
 
 class ExpenseStore(Protocol):
@@ -67,6 +90,10 @@ class ExpenseStore(Protocol):
     async def append_expense(self, expense: ExpenseRecord) -> None: ...
 
     async def update_expense(self, expense: ExpenseRecord) -> None: ...
+
+
+def is_recent_question(record: MessageRecord, since: datetime) -> bool:
+    return record.is_open_question and record.received_at >= since
 
 
 class JsonlMessageLog:
@@ -106,6 +133,21 @@ class JsonlMessageLog:
         with self._path.open("a", encoding="utf-8") as handle:
             handle.write(record.model_dump_json() + "\n")
         self._seen.add(record.key)
+
+    async def open_questions(self, since: datetime) -> list[MessageRecord]:
+        return [record for record in self._records() if is_recent_question(record, since)]
+
+    def _records(self) -> list[MessageRecord]:
+        if not self._path.exists():
+            return []
+        records = []
+        for line in self._path.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                try:
+                    records.append(MessageRecord.model_validate_json(line))
+                except ValueError:
+                    continue
+        return records
 
     def __len__(self) -> int:
         return len(self._seen)

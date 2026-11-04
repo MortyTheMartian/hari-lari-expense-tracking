@@ -20,6 +20,7 @@ from typing import Any
 
 import gspread
 from google.oauth2.service_account import Credentials
+from pydantic import ValidationError
 
 from .categories import Category1, Category2, Category3
 from .config import Settings
@@ -30,6 +31,7 @@ from .store import (
     JsonlMessageLog,
     MessageLog,
     MessageRecord,
+    is_recent_question,
 )
 from .telegram import supports_permalinks
 
@@ -314,6 +316,31 @@ class SheetsWorkbook:
             value_input_option="RAW",
         )
 
+    @staticmethod
+    def _decode_classification(cell: str | None) -> dict | None:
+        """The one column holding JSON rather than a scalar."""
+        if not cell:
+            return None
+        try:
+            decoded = json.loads(cell)
+        except ValueError:
+            return None
+        return decoded if isinstance(decoded, dict) else None
+
+    def _open_questions(self, since: datetime) -> list[MessageRecord]:
+        rows = self._tab(MESSAGE_LOG_TAB).get_all_values()[1:]
+        questions = []
+        for values in rows:
+            row = dict(zip(MESSAGE_LOG_COLUMNS, values, strict=False))
+            row["classification"] = self._decode_classification(row.get("classification"))
+            try:
+                record = MessageRecord.model_validate(row)
+            except ValidationError:
+                continue
+            if is_recent_question(record, since):
+                questions.append(record)
+        return questions
+
 
 class SheetsExpenseStore:
     """`ExpenseStore` over a `SheetsWorkbook`, off the event loop."""
@@ -342,6 +369,9 @@ class SheetsMessageLog:
 
     async def record(self, record: MessageRecord) -> None:
         await asyncio.to_thread(self._workbook._record, record)
+
+    async def open_questions(self, since: datetime) -> list[MessageRecord]:
+        return await asyncio.to_thread(self._workbook._open_questions, since)
 
 
 def service_account_email(settings: Settings) -> str | None:

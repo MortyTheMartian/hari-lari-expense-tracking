@@ -143,12 +143,37 @@ def test_bills_already_paid_are_not_settled_twice(recipients):
     assert result.kind is MatchKind.NEW
 
 
-def test_a_transfer_matching_no_combination_is_simply_new(recipients):
-    existing = bills(269, 150)
+def test_a_transfer_far_larger_than_the_unpaid_bills_is_simply_new(recipients):
+    """A supplier paid directly has nothing to do with two small open bills."""
+    existing = bills(269, 150)  # 419 k, well under half of the transfer
 
-    result = match(transfer_of(777), existing, recipients)
+    result = match(transfer_of(2_000), existing, recipients)
 
     assert result.kind is MatchKind.NEW
+
+
+def test_a_transfer_that_overshoots_the_unpaid_bills_asks(recipients):
+    """The real shape of a batch with one bill unreadable.
+
+    Four legible bills came to 722 k and the transfer to 980 k. Filing the
+    transfer as its own expense counts the whole reimbursement twice, which is
+    worse than a question, so the gap is put to a person instead.
+    """
+    existing = bills(136, 99, 107, 380)
+
+    result = match(transfer_of(980), existing, recipients)
+
+    assert result.kind is MatchKind.ASK
+    assert "258 k IDR is unaccounted for" in result.reason
+    assert len(result.candidates) == 4, "every unpaid bill, so the batch is visible"
+
+
+def test_the_question_says_a_bill_is_probably_missing(recipients):
+    existing = bills(136, 99, 107, 380)
+
+    result = match(transfer_of(980), existing, recipients)
+
+    assert "missing or unreadable" in result.reason
 
 
 def test_a_small_fee_on_the_transfer_does_not_prevent_the_match(recipients):
