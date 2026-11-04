@@ -18,6 +18,7 @@ from .config import Settings, get_settings
 from .pipeline import ExpensePipeline
 from .pricing import MODEL_RATES
 from .sheets import (
+    EXPENSE_COLUMNS,
     EXPENSES_TAB,
     MESSAGE_LOG_TAB,
     SheetsWorkbook,
@@ -300,7 +301,12 @@ def _config(settings: Settings) -> int:
 
 
 def _init_sheet(settings: Settings) -> int:
-    """Create the two tabs, and say what the sheet has to be shared with."""
+    """Check the expense headers, create the message log, name the account.
+
+    The expense tab was being kept by hand, so its columns are checked rather
+    than created: a renamed header should stop the bot before it writes a row
+    into the wrong place.
+    """
     email = service_account_email(settings)
     print(f"service account : {email or 'could not read the credentials'}")
     if not settings.google_sheet_id:
@@ -320,10 +326,11 @@ def _init_sheet(settings: Settings) -> int:
         print(f"\nShare it with {email} as an Editor, then try again.")
         return 1
 
+    print(f"expense tab     : {EXPENSES_TAB}, all {len(EXPENSE_COLUMNS)} columns present")
     if created:
         print(f"created tabs    : {', '.join(created)}")
     else:
-        print(f"tabs            : {EXPENSES_TAB} and {MESSAGE_LOG_TAB} were already there")
+        print(f"message log     : {MESSAGE_LOG_TAB} was already there")
     expenses = workbook._read_expenses()
     print(f"expenses on file: {len(expenses)}")
     print("\nThe existing tabs were not touched.")

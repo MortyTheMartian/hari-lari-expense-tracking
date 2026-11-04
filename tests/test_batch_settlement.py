@@ -1,0 +1,136 @@
+"""One transfer paying off several bills at once.
+
+Five bills photographed one by one become five rows, and the transfer settling
+them matches none of them on its own. Filing a sixth row for the full total is
+the one mistake that overstates a month, so this is the dangerous case.
+"""
+
+from datetime import date
+
+import pytest
+
+from hari_lari_expense_tracking.matching import MatchKind, find_match
+from hari_lari_expense_tracking.recipients import RecipientBook
+from hari_lari_expense_tracking.schema import DocumentType
+
+from .conftest import make_expense
+from .test_matching import record
+
+
+@pytest.fixture
+def recipients() -> RecipientBook:
+    return RecipientBook()
+
+
+def bills(*amounts_k: int):
+    """Unpaid bills, each from a different shop, all within a few days."""
+    return [
+        record(
+            f"exp_2026110{n}_bill{n}",
+            amount_k_idr=amount,
+            vendor=f"Shop {n}",
+            expense_date=date(2026, 11, 2),
+            bill_sent=True,
+        )
+        for n, amount in enumerate(amounts_k, start=1)
+    ]
+
+
+def transfer_of(amount_k: int, **overrides):
+    return make_expense(
+        amount=amount_k * 1000.0,
+        recipient="NI WAYAN EXAMPLE",
+        document_date="2026-11-04",
+        transfer_txn_id="TRX-BATCH",
+        **overrides,
+    )
+
+
+def match(incoming, existing, recipients):
+    return find_match(incoming, DocumentType.TRANSFER_RECEIPT, existing, recipients)
+
+
+def test_a_transfer_for_the_total_settles_every_bill_in_the_batch(recipients):
+    existing = bills(269, 150, 80, 1_200, 45)
+
+    result = match(transfer_of(1_744), existing, recipients)
+
+    assert result.kind is MatchKind.SETTLE_MANY
+    assert len(result.candidates) == 5
+    assert {c.expense_id for c in result.candidates} == {c.expense_id for c in existing}
+
+
+def test_only_the_bills_that_add_up_are_settled(recipients):
+    """The rest are still owed, so they must be left alone."""
+    existing = bills(269, 150, 80, 1_200, 45)
+
+    result = match(transfer_of(419), existing, recipients)
+
+    assert result.kind is MatchKind.SETTLE_MANY
+    assert sorted(c.amount_k_idr for c in result.candidates) == [150, 269]
+
+
+def test_a_single_bill_is_still_the_ordinary_one_to_one_match(recipients):
+    """The batch rule must not take over the common case."""
+    existing = bills(269, 1_200)
+
+    result = match(transfer_of(269), existing, recipients)
+
+    assert result.kind is MatchKind.ENRICH
+    assert result.expense is not None
+    assert result.expense.amount_k_idr == 269
+
+
+def test_one_bill_of_the_exact_amount_is_preferred_over_a_combination(recipients):
+    """300 could be the 300 bill, or 100 + 200. The single bill wins.
+
+    Guessing wrong here is recoverable and visible: the bills that were really
+    paid stay marked unpaid in the sheet, which is a gap you can see, not a
+    double count. So this takes the simpler reading instead of asking.
+    """
+    existing = bills(100, 200, 300)
+
+    result = match(transfer_of(300), existing, recipients)
+
+    assert result.kind is MatchKind.ENRICH
+    assert result.expense is not None
+    assert result.expense.amount_k_idr == 300
+
+
+def test_two_combinations_that_both_add_up_are_a_question(recipients):
+    existing = bills(100, 300, 150, 250)
+
+    result = match(transfer_of(400), existing, recipients)
+
+    assert result.kind is MatchKind.ASK, "100+300 and 150+250 both make 400"
+    assert "different sets" in result.reason
+    assert len(result.candidates) == 4, "all four are worth showing"
+
+
+def test_bills_already_paid_are_not_settled_twice(recipients):
+    existing = [
+        record("exp_a", amount_k_idr=269, bill_sent=True, transfer_sent=True),
+        record("exp_b", amount_k_idr=150, bill_sent=True, transfer_sent=True),
+    ]
+
+    result = match(transfer_of(419), existing, recipients)
+
+    assert result.kind is MatchKind.NEW
+
+
+def test_a_transfer_matching_no_combination_is_simply_new(recipients):
+    existing = bills(269, 150)
+
+    result = match(transfer_of(777), existing, recipients)
+
+    assert result.kind is MatchKind.NEW
+
+
+def test_a_small_fee_on_the_transfer_does_not_prevent_the_match(recipients):
+    """Bank fees and rounding move the total by a rupiah or two."""
+    existing = bills(269, 150)
+
+    result = match(transfer_of(420), existing, recipients)
+
+    assert result.kind is MatchKind.SETTLE_MANY
+    assert len(result.candidates) == 2

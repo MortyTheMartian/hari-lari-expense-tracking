@@ -24,6 +24,7 @@ def make_expense(**overrides) -> ExtractedExpense:
         "document_date": "2026-11-04",
         "category_1": Category1.CONSTRUCTION,
         "category_2": Category2.CONSTRUCTION_MATERIALS,
+        "category_3": None,
         "description": "cement and sand",
         "recipient": "I Wayan Test",
         "currency": Currency.IDR,

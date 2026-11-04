@@ -17,6 +17,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from enum import StrEnum
+from itertools import combinations
 
 from .recipients import RecipientBook
 from .schema import DocumentType, ExpenseRecord, ExtractedExpense, round_up_to_k_idr
@@ -37,9 +38,18 @@ TOLERANCE_K_IDR = 2
 _TXN_NOISE = re.compile(r"[^A-Za-z0-9]+")
 
 
+# One transfer often reimburses several bills at once. Combinations are checked
+# only up to this size, and only this many unpaid bills are considered, because
+# the number of subsets grows fast and a coincidental sum becomes likelier the
+# more of them there are to choose from.
+MAX_BILLS_PER_TRANSFER = 6
+MAX_UNPAID_CONSIDERED = 16
+
+
 class MatchKind(StrEnum):
     NEW = "new"
     ENRICH = "enrich"
+    SETTLE_MANY = "settle many"
     DUPLICATE = "duplicate"
     ASK = "ask"
 
@@ -130,7 +140,7 @@ def find_match(
     equal = [c for c in nearby if c.amount_k_idr == incoming_k]
 
     if document_type is DocumentType.TRANSFER_RECEIPT:
-        decision = _match_transfer(equal, agreeing)
+        decision = _match_transfer(equal, agreeing) or _match_several_bills(incoming_k, nearby)
     elif document_type is DocumentType.BILL:
         decision = _match_bill(equal, agreeing)
     else:
@@ -158,6 +168,59 @@ def find_match(
         )
 
     return Match(MatchKind.NEW, "nothing on file matches this amount and date")
+
+
+def _match_several_bills(incoming_k: int, nearby: Sequence[ExpenseRecord]) -> Match | None:
+    """One transfer reimbursing a batch of bills at once.
+
+    Five bills photographed separately become five rows, and the transfer that
+    settles them matches none of them on its own. Left alone that files a sixth
+    row for the full total, which is the one mistake that overstates a month.
+
+    So a combination is looked for. Coincidental sums are likelier than
+    coincidental single amounts, which is why nothing is settled unless exactly
+    one combination fits.
+    """
+    unpaid = sorted(
+        (c for c in nearby if c.has_bill and not c.has_transfer),
+        key=lambda c: c.expense_date or date.min,
+        reverse=True,
+    )[:MAX_UNPAID_CONSIDERED]
+    if len(unpaid) < 2:
+        return None
+
+    fits: list[tuple[ExpenseRecord, ...]] = []
+    for size in range(2, min(MAX_BILLS_PER_TRANSFER, len(unpaid)) + 1):
+        for combination in combinations(unpaid, size):
+            total = sum(c.amount_k_idr for c in combination)
+            if abs(total - incoming_k) <= TOLERANCE_K_IDR:
+                fits.append(combination)
+        if fits:
+            # Smaller combinations are the likelier reading, so once a size
+            # fits there is no point considering larger ones: adding a bill
+            # worth nothing is not a different answer.
+            break
+
+    if not fits:
+        return None
+    if len(fits) > 1:
+        return Match(
+            MatchKind.ASK,
+            f"{incoming_k} k IDR is the total of {len(fits)} different sets of unpaid "
+            "bills, so which ones it settles is not clear",
+            candidates=sorted(
+                {c.expense_id: c for fit in fits for c in fit}.values(),
+                key=lambda c: c.expense_id,
+            ),
+        )
+
+    chosen = list(fits[0])
+    return Match(
+        MatchKind.SETTLE_MANY,
+        f"settles {len(chosen)} unpaid bills totalling {incoming_k} k IDR: "
+        + ", ".join(c.expense_id for c in chosen),
+        candidates=chosen,
+    )
 
 
 def _how_matched(candidate: ExpenseRecord, agreeing: set[str]) -> str:

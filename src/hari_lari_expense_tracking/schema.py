@@ -7,12 +7,19 @@ given a default, and it rejects numeric bounds and string formats, so dates
 arrive as plain strings and are parsed here instead.
 """
 
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from enum import StrEnum
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from .categories import Category1, Category2, is_allowed_pair
+from .categories import (
+    Category1,
+    Category2,
+    Category3,
+    is_allowed_detail,
+    is_allowed_pair,
+)
 
 # --------------------------------------------------------------------------- #
 # Enumerations
@@ -58,27 +65,17 @@ class Currency(StrEnum):
     USD = "USD"
 
 
-class DocStatus(StrEnum):
-    """Which evidence we hold for an expense, so gaps are visible in the sheet."""
+@dataclass(frozen=True)
+class Evidence:
+    """Which of the two documents a photo provides.
 
-    BILL_ONLY = "bill only"
-    TRANSFER_ONLY = "transfer only"
-    BILL_AND_TRANSFER = "bill and transfer"
+    The sheet carries these as the two tick boxes, which makes "billed but
+    never paid" something you can filter for rather than something you have to
+    notice.
+    """
 
-    @property
-    def has_bill_evidence(self) -> bool:
-        return self in (DocStatus.BILL_ONLY, DocStatus.BILL_AND_TRANSFER)
-
-    @property
-    def has_transfer_evidence(self) -> bool:
-        return self in (DocStatus.TRANSFER_ONLY, DocStatus.BILL_AND_TRANSFER)
-
-
-class ReviewStatus(StrEnum):
-    AUTO_CONFIRMED = "auto confirmed"
-    NEEDS_REVIEW = "needs review"
-    HUMAN_CONFIRMED = "human confirmed"
-    REJECTED = "rejected"
+    bill: bool
+    transfer: bool
 
 
 class Action(StrEnum):
@@ -86,6 +83,7 @@ class Action(StrEnum):
 
     CREATED_EXPENSE = "created expense"
     ENRICHED_EXPENSE = "enriched expense"
+    SETTLED_MANY = "settled several bills"
     IGNORED = "ignored"
     ASKED_HUMAN = "asked human"
     DUPLICATE_MESSAGE = "duplicate message"
@@ -132,6 +130,10 @@ class ExtractedExpense(BaseModel):
     )
     category_1: Category1
     category_2: Category2
+    category_3: Category3 | None = Field(
+        description="What was bought in more detail, or null. Only the values allowed for "
+        "the chosen category_2; null whenever the document does not say enough."
+    )
     description: str = Field(
         description="What was bought, in a few words. Never a category name or an amount."
     )
@@ -165,6 +167,10 @@ class ExtractedExpense(BaseModel):
     def _check_pair(self) -> "ExtractedExpense":
         if not is_allowed_pair(self.category_1, self.category_2):
             raise ValueError(f"{self.category_2!r} is not a sub-category of {self.category_1!r}")
+        # Dropped rather than rejected: a detail that does not belong under this
+        # category costs nothing to discard, and the rest of the reading is good.
+        if not is_allowed_detail(self.category_2, self.category_3):
+            self.category_3 = None
         return self
 
     @property
@@ -196,6 +202,9 @@ class ExpenseRecord(BaseModel):
     expense_date: date | None
     category_1: Category1
     category_2: Category2
+    # Left empty whenever the document does not say enough to tell, which is
+    # most of the time outside supplies and construction materials.
+    category_3: Category3 | None = None
     description: str
     # Split because a bill and the transfer settling it name different parties:
     # the shop supplied the goods, a staff member fronted the cash. Keeping both
@@ -203,17 +212,13 @@ class ExpenseRecord(BaseModel):
     # empty for the ordinary case of paying a supplier directly.
     vendor: str
     reimbursed_to: str = ""
+    bill_sent: bool = False
+    transfer_sent: bool = False
     amount_k_idr: int
-    amount_idr_exact: int | None
-    currency: Currency
-    original_amount: float | None
-    payment_method: PaymentMethod
-    doc_status: DocStatus
-    transfer_txn_id: str | None
-    bill_photo_url: str | None
-    transfer_photo_url: str | None
-    review_status: ReviewStatus
     comment: str = ""
+    transfer_txn_id: str | None = None
+    bill_photo_url: str | None = None
+    transfer_photo_url: str | None = None
 
     # Where the row sits in the sheet. Not a column; needed to update in place.
     row_number: int | None = Field(default=None, exclude=True)
@@ -225,11 +230,11 @@ class ExpenseRecord(BaseModel):
 
     @property
     def has_bill(self) -> bool:
-        return self.doc_status in (DocStatus.BILL_ONLY, DocStatus.BILL_AND_TRANSFER)
+        return self.bill_sent
 
     @property
     def has_transfer(self) -> bool:
-        return self.doc_status in (DocStatus.TRANSFER_ONLY, DocStatus.BILL_AND_TRANSFER)
+        return self.transfer_sent
 
 
 def new_expense_id(when: date, suffix: str) -> str:
@@ -237,12 +242,12 @@ def new_expense_id(when: date, suffix: str) -> str:
     return f"exp_{when:%Y%m%d}_{suffix}"
 
 
-def doc_status_for(document_type: "DocumentType") -> DocStatus:
+def evidence_for(document_type: "DocumentType") -> Evidence:
     if document_type is DocumentType.BILL:
-        return DocStatus.BILL_ONLY
+        return Evidence(bill=True, transfer=False)
     if document_type is DocumentType.BILL_AND_RECEIPT:
-        return DocStatus.BILL_AND_TRANSFER
-    return DocStatus.TRANSFER_ONLY
+        return Evidence(bill=True, transfer=True)
+    return Evidence(bill=False, transfer=True)
 
 
 class Classification(BaseModel):

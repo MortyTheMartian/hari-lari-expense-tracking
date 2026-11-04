@@ -13,11 +13,11 @@ from pathlib import Path
 
 from .classifier import ClassificationResult
 from .config import Settings
-from .expenses import build_expense, merge_evidence
+from .expenses import build_expense, merge_evidence, settle_with_transfer
 from .matching import Match, MatchKind, find_match
 from .pricing import Usage
 from .recipients import RecipientBook
-from .schema import Action, Classification, MessageKind, ReviewStatus
+from .schema import Action, Classification, ExpenseRecord, MessageKind
 from .sheets import telegram_message_url
 from .store import ExpenseStore, MessageLog, MessageRecord
 from .telegram import Message, TelegramClient, Update
@@ -25,6 +25,16 @@ from .telegram import Message, TelegramClient, Update
 log = logging.getLogger(__name__)
 
 EXPENSE_COMMAND = "/expense"
+
+
+def _evidence_held(expense: ExpenseRecord) -> str:
+    """What we already have for an expense, for the question text."""
+    if expense.bill_sent and expense.transfer_sent:
+        return "bill and transfer"
+    if expense.bill_sent:
+        return "bill only"
+    return "transfer only"
+
 
 Classifier = Callable[[bytes | None, str], Awaitable[ClassificationResult]]
 
@@ -168,6 +178,21 @@ class ExpensePipeline:
                 message, result, photo_path, match.reason, match=match, message_url=url
             )
 
+        if match.kind is MatchKind.SETTLE_MANY:
+            for candidate in match.candidates:
+                await self._expenses.update_expense(
+                    settle_with_transfer(candidate, incoming, url, self._recipients)
+                )
+            return await self._remember(
+                message,
+                Action.SETTLED_MANY,
+                match.reason,
+                photo_path,
+                result=result,
+                expense_id=match.candidates[0].expense_id,
+                message_url=url,
+            )
+
         if match.kind is MatchKind.ENRICH and match.expense is not None:
             merged = merge_evidence(match.expense, incoming, document_type, url, self._recipients)
             await self._expenses.update_expense(merged)
@@ -187,7 +212,6 @@ class ExpensePipeline:
             self._recipients,
             message_url=url,
             received_on=message.received_on,
-            review_status=ReviewStatus.AUTO_CONFIRMED,
         )
         await self._expenses.append_expense(created)
         return await self._remember(
@@ -279,7 +303,7 @@ class ExpensePipeline:
                 lines.append(
                     f"  {candidate.expense_id}  {candidate.expense_date or 'undated'}  "
                     f"{candidate.amount_k_idr} k IDR  {' / '.join(candidate.parties)}  "
-                    f"({candidate.doc_status.value})"
+                    f"({_evidence_held(candidate)})"
                 )
         if message.body:
             lines += ["", f"The sender wrote: {message.body}"]

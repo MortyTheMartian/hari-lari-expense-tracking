@@ -13,7 +13,7 @@ names both parties, so the payee is easy to confuse with the sender.
 
 from datetime import date
 
-from .categories import ALLOWED_PAIRS, Category1
+from .categories import ALLOWED_CATEGORY_3, ALLOWED_PAIRS, Category1
 
 
 def _category_catalogue() -> str:
@@ -21,6 +21,14 @@ def _category_catalogue() -> str:
     for category_1 in Category1:
         allowed = sorted(c.value for c in ALLOWED_PAIRS[category_1])
         lines.append(f"- {category_1.value}: {', '.join(allowed)}")
+    return "\n".join(lines)
+
+
+def _detail_catalogue() -> str:
+    lines = []
+    for category_2, allowed in ALLOWED_CATEGORY_3.items():
+        lines.append(f"- {category_2.value}: {', '.join(sorted(c.value for c in allowed))}")
+    lines.append("- anything else: null, there is no third level")
     return "\n".join(lines)
 
 
@@ -89,6 +97,11 @@ final amount payable, labelled something like "Total", "Jumlah", "Total Bayar", 
 Tagihan", "Grand Total" or "Nominal", and not a subtotal, a line item, a balance or an
 account balance after the transfer.
 
+If one photo shows **several separate bills**, laid out side by side or overlapping, add
+up their totals and return the sum, and say in `note` how many bills you counted and
+what each came to. If you cannot see every total clearly enough to add them up, choose
+"inconclusive" instead of returning a partial sum.
+
 Set `currency` to what the document shows. It is almost always IDR. Do not convert
 anything into IDR yourself: record the printed figure and its currency.
 
@@ -131,6 +144,19 @@ Pick one `category_1` and one `category_2` that is listed under it:
 {_category_catalogue()}
 
 {_GUIDANCE}
+
+### The third level
+
+`category_3` is optional detail, and only a few categories have any values to choose
+from:
+
+{_detail_catalogue()}
+
+Use it only when the document itself makes it plain, and return null otherwise. A fruit
+and vegetable bill is Kitchen/Food, but coffee beans, tea, syrups, milk and the fruit for
+juices are Bar/Drinks. Where a bill covers both, pick whichever accounts for more of the
+total. Never choose a value that is not listed under the `category_2` you picked, and
+never guess the detail from the shop's name alone.
 
 ## Description
 

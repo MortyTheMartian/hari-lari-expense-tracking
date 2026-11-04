@@ -14,21 +14,16 @@ import asyncio
 import json
 import logging
 from datetime import date, datetime
+from enum import Enum
 from pathlib import Path
 from typing import Any
 
 import gspread
 from google.oauth2.service_account import Credentials
 
-from .categories import Category1, Category2
+from .categories import Category1, Category2, Category3
 from .config import Settings
-from .schema import (
-    Currency,
-    DocStatus,
-    ExpenseRecord,
-    PaymentMethod,
-    ReviewStatus,
-)
+from .schema import ExpenseRecord
 from .store import (
     ExpenseStore,
     JsonlExpenseStore,
@@ -42,29 +37,31 @@ log = logging.getLogger(__name__)
 
 SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
 
-EXPENSES_TAB = "Expenses"
+EXPENSES_TAB = "ExpensesByLineItem"
 MESSAGE_LOG_TAB = "MessageLog"
 
-EXPENSE_COLUMNS = [
-    "expense_id",
-    "expense_date",
-    "category_1",
-    "category_2",
-    "description",
-    "vendor",
-    "reimbursed_to",
-    "amount_k_idr",
-    "amount_idr_exact",
-    "currency",
-    "original_amount",
-    "payment_method",
-    "doc_status",
-    "transfer_txn_id",
-    "bill_photo_url",
-    "transfer_photo_url",
-    "review_status",
-    "comment",
-]
+# The headers as they stand in the sheet, paired with the field each one holds.
+# Driven from the sheet's own wording rather than from the model, so the column
+# order and the spelling stay the sheet's to decide.
+EXPENSE_FIELD_BY_HEADER: dict[str, str] = {
+    "Expense ID": "expense_id",
+    "Expense Date": "expense_date",
+    "Expense Category1": "category_1",
+    "Expense Category2": "category_2",
+    "Expense Category3": "category_3",
+    "Expense Documentation": "description",
+    "Recipient": "vendor",
+    "Reimbursed to": "reimbursed_to",
+    "Bill/Screenshot was sent": "bill_sent",
+    "Transfer Receipt was sent": "transfer_sent",
+    "Expense Amount (in k IDR)": "amount_k_idr",
+    "Comment": "comment",
+    "Transfer Reference": "transfer_txn_id",
+    "Bill Photo": "bill_photo_url",
+    "Transfer Photo": "transfer_photo_url",
+}
+
+EXPENSE_COLUMNS = list(EXPENSE_FIELD_BY_HEADER)
 
 MESSAGE_LOG_COLUMNS = [
     "received_at",
@@ -124,8 +121,12 @@ def _credentials(settings: Settings) -> Credentials:
 def _to_cell(value: Any) -> Any:
     if value is None:
         return ""
+    if isinstance(value, Enum):
+        # StrEnum would survive being sent as-is, but only by being a str.
+        return value.value
     if isinstance(value, bool):
-        return "yes" if value else "no"
+        # So the tick-box columns read as booleans in the sheet rather than text.
+        return "TRUE" if value else "FALSE"
     if isinstance(value, date):
         return value.isoformat()
     if isinstance(value, datetime):
@@ -137,6 +138,16 @@ def _to_cell(value: Any) -> Any:
 
 def _blank_to_none(value: Any) -> Any:
     return None if value in ("", None) else value
+
+
+_TRUTHY = {"true", "yes", "y", "x", "1", "✓", "ya", "sudah"}
+
+
+def _as_bool(value: Any) -> bool:
+    """Generous, because these columns were being ticked by hand until now."""
+    if isinstance(value, bool):
+        return value
+    return str(value or "").strip().casefold() in _TRUTHY
 
 
 def _as_int(value: Any) -> int | None:
@@ -177,23 +188,28 @@ class SheetsWorkbook:
     # --- setup --------------------------------------------------------- #
 
     def ensure_tabs(self) -> list[str]:
-        """Create the two tabs with their headers if they are not there yet.
+        """Check the expense headers and create the message log if it is absent.
 
-        The existing tabs, including ExpensesByLineItem, Injections and
-        Uncertainties, are left untouched.
+        The expense tab is the one that was being kept by hand, so its headers
+        are read rather than written: the sheet decides what the columns are
+        called and this complains when it no longer agrees.
         """
-        created = []
         existing = {worksheet.title for worksheet in self._spreadsheet.worksheets()}
-        for title, columns in (
-            (EXPENSES_TAB, EXPENSE_COLUMNS),
-            (MESSAGE_LOG_TAB, MESSAGE_LOG_COLUMNS),
-        ):
-            if title in existing:
-                continue
-            worksheet = self._spreadsheet.add_worksheet(title=title, rows=1000, cols=len(columns))
-            worksheet.update(range_name="A1", values=[columns])
+        if EXPENSES_TAB not in existing:
+            raise ValueError(f"{EXPENSES_TAB} is not a tab in this spreadsheet")
+        headers = self._expense_headers()
+        missing = [header for header in EXPENSE_COLUMNS if header not in headers]
+        if missing:
+            raise ValueError(f"{EXPENSES_TAB} has no column headed {', '.join(missing)}")
+
+        created = []
+        if MESSAGE_LOG_TAB not in existing:
+            worksheet = self._spreadsheet.add_worksheet(
+                title=MESSAGE_LOG_TAB, rows=1000, cols=len(MESSAGE_LOG_COLUMNS)
+            )
+            worksheet.update(range_name="A1", values=[MESSAGE_LOG_COLUMNS])
             worksheet.freeze(rows=1)
-            created.append(title)
+            created.append(MESSAGE_LOG_TAB)
         return created
 
     def _tab(self, title: str) -> gspread.Worksheet:
@@ -201,11 +217,21 @@ class SheetsWorkbook:
 
     # --- expenses ------------------------------------------------------ #
 
+    def _expense_headers(self) -> list[str]:
+        """Stripped, because two of them were typed with a trailing space."""
+        return [header.strip() for header in self._tab(EXPENSES_TAB).row_values(1)]
+
     def _read_expenses(self) -> list[ExpenseRecord]:
-        rows = self._tab(EXPENSES_TAB).get_all_records(expected_headers=EXPENSE_COLUMNS)
+        headers = self._expense_headers()
+        rows = self._tab(EXPENSES_TAB).get_all_values()[1:]
         expenses = []
-        for index, row in enumerate(rows, start=2):  # row 1 holds the headers
-            if not row.get("expense_id"):
+        for index, values in enumerate(rows, start=2):  # row 1 holds the headers
+            row = dict(zip(headers, values, strict=False))
+            # Only rows this service wrote carry an id, which is what keeps the
+            # 437 hand-entered ones out of the matching: they are closed
+            # history, and treating them as awaiting a receipt would let a new
+            # transfer attach itself to one of them.
+            if not str(row.get("Expense ID") or "").strip():
                 continue
             try:
                 expenses.append(self._to_record(row, index))
@@ -214,48 +240,57 @@ class SheetsWorkbook:
         return expenses
 
     def _to_record(self, row: dict[str, Any], row_number: int) -> ExpenseRecord:
+        detail = _blank_to_none(row.get("Expense Category3"))
         return ExpenseRecord(
-            expense_id=str(row["expense_id"]).strip(),
-            expense_date=_as_date(row.get("expense_date")),
-            category_1=Category1(str(row["category_1"]).strip()),
-            category_2=Category2(str(row["category_2"]).strip()),
-            description=str(row.get("description") or ""),
-            vendor=str(row.get("vendor") or ""),
-            reimbursed_to=str(row.get("reimbursed_to") or ""),
-            amount_k_idr=_as_int(row.get("amount_k_idr")) or 0,
-            amount_idr_exact=_as_int(row.get("amount_idr_exact")),
-            currency=Currency(str(row.get("currency") or "IDR").strip()),
-            original_amount=(
-                float(row["original_amount"])
-                if _blank_to_none(row.get("original_amount"))
-                else None
-            ),
-            payment_method=PaymentMethod(str(row.get("payment_method") or "Unknown").strip()),
-            doc_status=DocStatus(str(row["doc_status"]).strip()),
-            transfer_txn_id=_blank_to_none(row.get("transfer_txn_id")),
-            bill_photo_url=_blank_to_none(row.get("bill_photo_url")),
-            transfer_photo_url=_blank_to_none(row.get("transfer_photo_url")),
-            review_status=ReviewStatus(str(row.get("review_status") or "needs review").strip()),
-            comment=str(row.get("comment") or ""),
+            expense_id=str(row["Expense ID"]).strip(),
+            expense_date=_as_date(row.get("Expense Date")),
+            category_1=Category1(str(row["Expense Category1"]).strip()),
+            category_2=Category2(str(row["Expense Category2"]).strip()),
+            category_3=Category3(str(detail).strip()) if detail else None,
+            description=str(row.get("Expense Documentation") or ""),
+            vendor=str(row.get("Recipient") or ""),
+            reimbursed_to=str(row.get("Reimbursed to") or ""),
+            bill_sent=_as_bool(row.get("Bill/Screenshot was sent")),
+            transfer_sent=_as_bool(row.get("Transfer Receipt was sent")),
+            amount_k_idr=_as_int(row.get("Expense Amount (in k IDR)")) or 0,
+            comment=str(row.get("Comment") or ""),
+            transfer_txn_id=_blank_to_none(row.get("Transfer Reference")),
+            bill_photo_url=_blank_to_none(row.get("Bill Photo")),
+            transfer_photo_url=_blank_to_none(row.get("Transfer Photo")),
             row_number=row_number,
         )
 
-    def _row_values(self, expense: ExpenseRecord) -> list[Any]:
+    def _row_values(self, expense: ExpenseRecord, headers: list[str]) -> list[Any]:
+        """Laid out to match the sheet's own column order, whatever it is."""
         payload = expense.model_dump()
-        return [_to_cell(payload[column]) for column in EXPENSE_COLUMNS]
+        return [
+            _to_cell(payload.get(EXPENSE_FIELD_BY_HEADER.get(header, ""))) for header in headers
+        ]
 
     def _append_expense(self, expense: ExpenseRecord) -> None:
+        headers = self._expense_headers()
         self._tab(EXPENSES_TAB).append_row(
-            self._row_values(expense), value_input_option="USER_ENTERED"
+            self._row_values(expense, headers),
+            value_input_option="USER_ENTERED",
+            table_range="A1",
         )
 
     def _update_expense(self, expense: ExpenseRecord) -> None:
         if expense.row_number is None:
             raise ValueError(f"{expense.expense_id} has no row number, so it cannot be updated")
-        last_column = chr(ord("A") + len(EXPENSE_COLUMNS) - 1)
-        self._tab(EXPENSES_TAB).update(
-            range_name=f"A{expense.row_number}:{last_column}{expense.row_number}",
-            values=[self._row_values(expense)],
+        headers = self._expense_headers()
+        tab = self._tab(EXPENSES_TAB)
+        # Guard against the row having moved since it was read: writing the
+        # wrong row would silently rewrite a different expense.
+        found = tab.cell(expense.row_number, 1).value
+        if (found or "").strip() != expense.expense_id:
+            raise ValueError(
+                f"row {expense.row_number} now holds {found!r}, not {expense.expense_id}"
+            )
+        last = gspread.utils.rowcol_to_a1(1, len(headers)).rstrip("1")
+        tab.update(
+            range_name=f"A{expense.row_number}:{last}{expense.row_number}",
+            values=[self._row_values(expense, headers)],
             value_input_option="USER_ENTERED",
         )
 

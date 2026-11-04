@@ -78,7 +78,7 @@ spreadsheet id from its URL in `GOOGLE_SHEET_ID`. Finally:
 uv run expense-bot init-sheet
 ```
 
-That prints the address to share with, creates the `Expenses` and `MessageLog` tabs with
+That prints the address to share with, checks the expense headers, creates `MessageLog` with
 their headers, and leaves every existing tab alone. Until `GOOGLE_SHEET_ID` and the key are
 both in place, the bot writes to `data/expenses.jsonl` and `data/message_log.jsonl` instead
 of failing, so the Telegram side can be worked on first.
@@ -186,6 +186,14 @@ alone. Names are compared on a normalised prefix, because bank apps truncate the
 that matches a bill with no payment yet **completes** it; a bill that matches a payment with
 no bill yet does the same in reverse.
 
+A transfer that matches no single bill is tried against **combinations** of the unpaid ones,
+because one reimbursement often covers a batch: five bills photographed separately become
+five rows, and the payment settling them matches none of them alone. Left unhandled that
+files a sixth row for the full total, which is the one mistake that overstates a month.
+Coincidental sums are likelier than coincidental single amounts, so nothing is settled
+unless exactly one combination fits, and the rows that were settled together say so in
+their comment.
+
 Everything else is a **question**, and that is the point rather than a shortcoming:
 
 - Two unpaid bills with the same amount and date, so which one a receipt settles is
@@ -196,45 +204,52 @@ Everything else is a **question**, and that is the point rather than a shortcomi
   construction materials do get bought twice in a day.
 - An amount within 2 k IDR of an expense on file but not equal to it.
 - A document in a currency the sheet does not total.
+- A transfer that is the total of two different possible sets of unpaid bills.
 
 Nothing is written while a question is open, and the question carries the figures and the
 rows already on file, so it can be answered from a phone.
 
 ## The sheet
 
-One row per expense in `Expenses`:
+Rows go into `ExpensesByLineItem`, the tab that was being kept by hand, so there is one
+place to look rather than two and the existing pivot keeps working. The column headers are
+the sheet's own, read at startup rather than written, and `init-sheet` refuses to run if any
+of them has been renamed — better to stop than to write a row into the wrong column.
 
-| Column               | Type                                            | Written by                           |
-| -------------------- | ----------------------------------------------- | ------------------------------------ |
-| `expense_id`         | text                                            | us, the key the evidence hangs off   |
-| `expense_date`       | date the money left the account                 | the transfer receipt, else the message date |
-| `category_1`         | Construction, Operations, Marketing, Rent, Other | classifier                          |
-| `category_2`         | controlled vocabulary, see `categories.py`      | classifier                           |
-| `description`        | text                                            | classifier                           |
-| `vendor`             | text, canonicalised                             | classifier plus `recipient_aliases`  |
-| `reimbursed_to`      | text, empty unless a reimbursement              | the transfer, once it matches a bill |
-| `amount_k_idr`       | integer, rounded up                             | us, from the exact rupiah            |
-| `amount_idr_exact`   | integer                                         | classifier, as printed               |
-| `currency`           | IDR, EUR, USD                                   | classifier                           |
-| `original_amount`    | number, only when not IDR                       | classifier                           |
-| `payment_method`     | Bank Transfer, Cash, Card, E-Wallet, Unknown     | classifier                          |
-| `doc_status`         | bill only, transfer only, bill and transfer     | us                                   |
-| `transfer_txn_id`    | text                                            | classifier, the duplicate key        |
-| `bill_photo_url`     | Drive link                                      | us                                   |
-| `transfer_photo_url` | Drive link                                      | us                                   |
-| `review_status`      | auto confirmed, needs review, human confirmed, rejected | us                           |
-| `comment`            | text                                            | whoever needs to say something       |
+| Column                      | Type                                             | Written by                           |
+| --------------------------- | ------------------------------------------------ | ------------------------------------ |
+| `Expense ID`                | text                                             | us, the key the evidence hangs off   |
+| `Expense Date`              | date the money left the account                  | the transfer receipt, else the message date |
+| `Expense Category1`         | Construction, Operations, Marketing, Rent, Other | classifier                           |
+| `Expense Category2`         | controlled vocabulary, see `categories.py`       | classifier                           |
+| `Expense Category3`         | optional detail, empty unless the document says  | classifier                           |
+| `Expense Documentation`     | text, what was bought                            | classifier                           |
+| `Recipient`                 | the vendor, canonicalised                        | classifier plus `recipient_aliases`  |
+| `Reimbursed to`             | empty unless a reimbursement                     | the transfer, once it matches a bill |
+| `Bill/Screenshot was sent`  | boolean                                          | us                                   |
+| `Transfer Receipt was sent` | boolean                                          | us                                   |
+| `Expense Amount (in k IDR)` | integer, rounded up                              | us, from the exact rupiah            |
+| `Comment`                   | text                                             | whoever needs to say something       |
+| `Transfer Reference`        | text                                             | classifier, the duplicate key        |
+| `Bill Photo`                | Telegram permalink                               | us                                   |
+| `Transfer Photo`            | Telegram permalink                               | us                                   |
 
-`amount_k_idr` keeps the unit the sheet has always used, and always rounds **up** to the
-next thousand, so 102,500 IDR becomes 103. The classifier reads the exact rupiah off the
-document and `round_up_to_k_idr` does the division, because asking a language model to do
-arithmetic is a needless source of error. `amount_idr_exact` keeps the real figure so the
-rounding stays auditable.
+Only rows carrying an `Expense ID` take part in matching. The 437 rows entered by hand are
+closed history, and treating one of them as still awaiting a receipt would let a new
+transfer attach itself to an expense from months ago.
+
+`Expense Amount (in k IDR)` keeps the unit the sheet has always used, and always rounds
+**up** to the next thousand, so 102,500 IDR becomes 103. The classifier reads the exact
+rupiah off the document and `round_up_to_k_idr` does the division, because asking a
+language model to do arithmetic is a needless source of error.
+
+The two booleans are what make matching possible, and they also make a gap visible: a row
+with a bill and no transfer receipt is an expense nobody has paid yet, which is something
+you can filter for rather than something you have to notice.
 
 Totals are in IDR only. There is no currency conversion anywhere in this service: a
-document in another currency, like the GoDaddy invoice in the existing history, is recorded
-with what it says and sent for review, because inventing an exchange rate would quietly
-move the totals.
+document in another currency, like the GoDaddy invoice in the existing history, goes
+straight to a question, because inventing an exchange rate would quietly move the totals.
 
 A second sheet, `MessageLog`, holds one row per message received, including the ones judged
 not to be expenses: the Telegram ids, the sender, the verdict, the confidence, which expense

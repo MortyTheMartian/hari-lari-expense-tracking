@@ -18,11 +18,8 @@ from hari_lari_expense_tracking.matching import (
 from hari_lari_expense_tracking.recipients import RecipientBook
 from hari_lari_expense_tracking.schema import (
     Currency,
-    DocStatus,
     DocumentType,
     ExpenseRecord,
-    PaymentMethod,
-    ReviewStatus,
 )
 
 from .conftest import make_expense
@@ -40,7 +37,8 @@ def record(
     vendor: str = "I Wayan Test",
     reimbursed_to: str = "",
     expense_date: date | None = date(2026, 11, 4),
-    doc_status: DocStatus = DocStatus.BILL_ONLY,
+    bill_sent: bool = False,
+    transfer_sent: bool = False,
     transfer_txn_id: str | None = None,
 ) -> ExpenseRecord:
     return ExpenseRecord(
@@ -51,16 +49,10 @@ def record(
         description="cement and sand",
         vendor=vendor,
         reimbursed_to=reimbursed_to,
+        bill_sent=bill_sent,
+        transfer_sent=transfer_sent,
         amount_k_idr=amount_k_idr,
-        amount_idr_exact=amount_k_idr * 1000,
-        currency=Currency.IDR,
-        original_amount=None,
-        payment_method=PaymentMethod.BANK_TRANSFER,
-        doc_status=doc_status,
         transfer_txn_id=transfer_txn_id,
-        bill_photo_url=None,
-        transfer_photo_url=None,
-        review_status=ReviewStatus.AUTO_CONFIRMED,
     )
 
 
@@ -73,7 +65,7 @@ def match(incoming, document_type, existing, recipients):
 
 def test_the_same_transaction_id_is_the_same_payment(recipients):
     """The case the Uncertainties sheet records: one payment, sent twice."""
-    existing = [record(doc_status=DocStatus.TRANSFER_ONLY, transfer_txn_id="TRX-9981")]
+    existing = [record(transfer_sent=True, transfer_txn_id="TRX-9981")]
 
     result = match(
         make_expense(transfer_txn_id="TRX-9981"),
@@ -93,7 +85,7 @@ def test_a_transaction_id_outranks_a_different_amount_and_recipient(recipients):
             amount_k_idr=999,
             vendor="Someone Else Entirely",
             expense_date=date(2026, 1, 1),
-            doc_status=DocStatus.TRANSFER_ONLY,
+            transfer_sent=True,
             transfer_txn_id="TRX-9981",
         )
     ]
@@ -139,7 +131,7 @@ def test_references_that_differ_at_all_are_kept_apart(left, right):
 
 
 def test_a_receipt_settles_the_bill_it_matches(recipients):
-    existing = [record(doc_status=DocStatus.BILL_ONLY)]
+    existing = [record(bill_sent=True)]
 
     result = match(
         make_expense(transfer_txn_id="TRX-1"), DocumentType.TRANSFER_RECEIPT, existing, recipients
@@ -151,7 +143,7 @@ def test_a_receipt_settles_the_bill_it_matches(recipients):
 
 
 def test_a_bill_documents_the_transfer_it_matches(recipients):
-    existing = [record(doc_status=DocStatus.TRANSFER_ONLY, transfer_txn_id="TRX-1")]
+    existing = [record(transfer_sent=True, transfer_txn_id="TRX-1")]
 
     result = match(make_expense(transfer_txn_id=None), DocumentType.BILL, existing, recipients)
 
@@ -160,7 +152,7 @@ def test_a_bill_documents_the_transfer_it_matches(recipients):
 
 
 def test_a_bill_paid_a_few_days_later_still_matches(recipients):
-    existing = [record(expense_date=date(2026, 11, 1), doc_status=DocStatus.BILL_ONLY)]
+    existing = [record(expense_date=date(2026, 11, 1), bill_sent=True)]
 
     result = match(
         make_expense(document_date="2026-11-06", transfer_txn_id="TRX-1"),
@@ -173,7 +165,7 @@ def test_a_bill_paid_a_few_days_later_still_matches(recipients):
 
 
 def test_a_payment_long_after_the_bill_is_treated_as_separate(recipients):
-    existing = [record(expense_date=date(2026, 9, 1), doc_status=DocStatus.BILL_ONLY)]
+    existing = [record(expense_date=date(2026, 9, 1), bill_sent=True)]
 
     result = match(
         make_expense(document_date="2026-11-04", transfer_txn_id="TRX-1"),
@@ -189,7 +181,7 @@ def test_a_payment_long_after_the_bill_is_treated_as_separate(recipients):
 
 
 def test_a_name_truncated_by_the_bank_app_matches_the_full_one(recipients):
-    existing = [record(vendor="Recipient Two Example Aaa Bbbb", doc_status=DocStatus.BILL_ONLY)]
+    existing = [record(vendor="Recipient Two Example Aaa Bbbb", bill_sent=True)]
 
     result = match(
         make_expense(recipient="Recipient Two Example Aaa", transfer_txn_id="TRX-1"),
@@ -202,7 +194,7 @@ def test_a_name_truncated_by_the_bank_app_matches_the_full_one(recipients):
 
 
 def test_a_known_misspelling_matches_through_the_alias_file(recipients):
-    existing = [record(vendor="Recipient One Example Aa", doc_status=DocStatus.BILL_ONLY)]
+    existing = [record(vendor="Recipient One Example Aa", bill_sent=True)]
 
     result = match(
         make_expense(recipient="Recipient One Example Ab", transfer_txn_id="TRX-1"),
@@ -243,7 +235,7 @@ def test_a_transfer_to_a_different_party_settles_the_bill_it_matches(recipients)
     produced two rows for one expense: a fruit bill from TRIGUNA BUAH and a
     269,000 transfer to NI WAYAN EXAMPLE.
     """
-    existing = [record(vendor="TRIGUNA BUAH", amount_k_idr=269, doc_status=DocStatus.BILL_ONLY)]
+    existing = [record(vendor="TRIGUNA BUAH", amount_k_idr=269, bill_sent=True)]
 
     result = match(
         make_expense(recipient="NI WAYAN EXAMPLE", amount=269_000.0, transfer_txn_id="TRX-1"),
@@ -263,7 +255,7 @@ def test_a_transfer_long_after_an_unrelated_bill_of_the_same_size_is_separate(re
             vendor="TRIGUNA BUAH",
             amount_k_idr=269,
             expense_date=date(2026, 11, 4),
-            doc_status=DocStatus.BILL_ONLY,
+            bill_sent=True,
         )
     ]
 
@@ -287,8 +279,8 @@ def test_a_transfer_long_after_an_unrelated_bill_of_the_same_size_is_separate(re
 
 def test_two_identical_unpaid_bills_mean_the_receipt_is_ambiguous(recipients):
     existing = [
-        record("exp_a", doc_status=DocStatus.BILL_ONLY),
-        record("exp_b", doc_status=DocStatus.BILL_ONLY),
+        record("exp_a", bill_sent=True),
+        record("exp_b", bill_sent=True),
     ]
 
     result = match(
@@ -301,7 +293,7 @@ def test_two_identical_unpaid_bills_mean_the_receipt_is_ambiguous(recipients):
 
 def test_a_second_receipt_for_a_settled_expense_is_a_question(recipients):
     """An instalment and a payment documented twice look identical from here."""
-    existing = [record(doc_status=DocStatus.BILL_AND_TRANSFER, transfer_txn_id="TRX-EARLIER")]
+    existing = [record(bill_sent=True, transfer_sent=True, transfer_txn_id="TRX-EARLIER")]
 
     result = match(
         make_expense(transfer_txn_id="TRX-LATER"),
@@ -316,7 +308,7 @@ def test_a_second_receipt_for_a_settled_expense_is_a_question(recipients):
 
 def test_the_same_bill_again_is_a_question_not_a_silent_duplicate(recipients):
     """Bills have no reference, so two identical purchases cannot be ruled out."""
-    existing = [record(doc_status=DocStatus.BILL_ONLY)]
+    existing = [record(bill_sent=True)]
 
     result = match(make_expense(transfer_txn_id=None), DocumentType.BILL, existing, recipients)
 
@@ -325,7 +317,7 @@ def test_the_same_bill_again_is_a_question_not_a_silent_duplicate(recipients):
 
 
 def test_an_amount_close_but_not_equal_is_a_question(recipients):
-    existing = [record(amount_k_idr=104, doc_status=DocStatus.BILL_ONLY)]
+    existing = [record(amount_k_idr=104, bill_sent=True)]
 
     result = match(
         make_expense(amount=102_500.0, transfer_txn_id="TRX-1"),
@@ -339,7 +331,7 @@ def test_an_amount_close_but_not_equal_is_a_question(recipients):
 
 
 def test_a_clearly_different_amount_is_simply_a_new_expense(recipients):
-    existing = [record(amount_k_idr=4_512, doc_status=DocStatus.BILL_ONLY)]
+    existing = [record(amount_k_idr=4_512, bill_sent=True)]
 
     result = match(
         make_expense(amount=102_500.0, transfer_txn_id="TRX-1"),

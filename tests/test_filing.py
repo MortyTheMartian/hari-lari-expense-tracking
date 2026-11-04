@@ -8,14 +8,13 @@ from datetime import date
 
 import pytest
 
+from hari_lari_expense_tracking.categories import Category1, Category2, Category3
 from hari_lari_expense_tracking.pipeline import ExpensePipeline
 from hari_lari_expense_tracking.recipients import RecipientBook
 from hari_lari_expense_tracking.schema import (
     Action,
-    DocStatus,
     DocumentType,
     MessageKind,
-    PaymentMethod,
 )
 from hari_lari_expense_tracking.sheets import telegram_message_url
 from hari_lari_expense_tracking.store import JsonlExpenseStore, JsonlMessageLog
@@ -102,10 +101,9 @@ async def test_a_bill_then_the_transfer_reimbursing_it_make_one_row(telegram, se
     assert row.vendor == "TRIGUNA BUAH", "the bill says who sold the fruit"
     assert row.reimbursed_to == "NI WAYAN EXAMPLE", "the transfer says who was paid back"
     assert row.amount_k_idr == 269
-    assert row.doc_status is DocStatus.BILL_AND_TRANSFER
+    assert row.bill_sent and row.transfer_sent
     # The expense date is the bank outflow, which only the transfer knows.
     assert row.expense_date == date(2026, 11, 4)
-    assert row.payment_method is PaymentMethod.BANK_TRANSFER
     assert row.transfer_txn_id == "20261104CENAIDJA51023992027"
 
 
@@ -125,6 +123,56 @@ async def test_paying_a_supplier_directly_leaves_reimbursed_to_empty(telegram, s
     assert rows[0].reimbursed_to == ""
 
 
+async def test_one_transfer_for_three_bills_adds_no_sixth_row(telegram, settings, expenses):
+    """The overstatement risk: five photos, one payment, and no extra expense."""
+    pipeline = build(telegram, settings, FakeClassifier(), expenses)
+    for n, amount in enumerate((269_000.0, 150_000.0, 80_000.0), start=1):
+        pipeline._classify = FakeClassifier(
+            result_for(DocumentType.BILL, amount=amount, recipient=f"Shop {n}")
+        )
+        await send(pipeline, message_id=100 + n)
+
+    pipeline._classify = FakeClassifier(
+        result_for(
+            DocumentType.TRANSFER_RECEIPT,
+            amount=499_000.0,
+            recipient="NI WAYAN EXAMPLE",
+            transfer_txn_id="TRX-BATCH",
+        )
+    )
+    outcome = await send(pipeline, message_id=200)
+
+    assert outcome.action is Action.SETTLED_MANY
+    rows = await expenses.load_expenses()
+    assert len(rows) == 3, "no row for the transfer itself"
+    assert all(row.transfer_sent for row in rows)
+    assert sum(row.amount_k_idr for row in rows) == 499, "and the total is unchanged"
+    assert all("settled together" in row.comment for row in rows)
+
+
+async def test_the_detail_category_is_recorded_when_the_bill_gives_one(
+    telegram, settings, expenses
+):
+    pipeline = build(
+        telegram,
+        settings,
+        FakeClassifier(
+            result_for(
+                DocumentType.BILL,
+                category_1=Category1.OPERATIONS,
+                category_2=Category2.SUPPLIES,
+                category_3=Category3.BAR_DRINKS,
+                description="coffee beans",
+            )
+        ),
+        expenses,
+    )
+
+    await send(pipeline)
+
+    assert (await expenses.load_expenses())[0].category_3 is Category3.BAR_DRINKS
+
+
 # --- a new expense ------------------------------------------------------ #
 
 
@@ -137,7 +185,7 @@ async def test_a_receipt_with_nothing_on_file_creates_a_row(telegram, settings, 
     rows = await expenses.load_expenses()
     assert len(rows) == 1
     assert rows[0].vendor == "I Wayan Test"
-    assert rows[0].doc_status is DocStatus.TRANSFER_ONLY
+    assert rows[0].transfer_sent and not rows[0].bill_sent
 
 
 async def test_the_amount_is_rounded_up_to_the_next_thousand(telegram, settings, expenses):
@@ -147,8 +195,7 @@ async def test_the_amount_is_rounded_up_to_the_next_thousand(telegram, settings,
     await send(pipeline)
 
     row = (await expenses.load_expenses())[0]
-    assert row.amount_idr_exact == 102_500
-    assert row.amount_k_idr == 103
+    assert row.amount_k_idr == 103, "102,500 rupiah is 103k, not 102k"
 
 
 async def test_the_row_links_back_to_the_telegram_message(telegram, settings, expenses):
@@ -177,7 +224,7 @@ async def test_a_bill_then_its_receipt_make_one_row_not_two(telegram, settings, 
     assert second.action is Action.ENRICHED_EXPENSE
     rows = await expenses.load_expenses()
     assert len(rows) == 1, "the receipt must not open a second expense"
-    assert rows[0].doc_status is DocStatus.BILL_AND_TRANSFER
+    assert rows[0].bill_sent and rows[0].transfer_sent
     assert rows[0].bill_photo_url is not None
     assert rows[0].transfer_photo_url is not None
     assert rows[0].transfer_txn_id == "TRX-NEW"

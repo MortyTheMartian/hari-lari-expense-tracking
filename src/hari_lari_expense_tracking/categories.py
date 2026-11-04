@@ -135,8 +135,76 @@ LEGACY_CATEGORY_2: dict[str, Category2] = {
 }
 
 
+class Category3(StrEnum):
+    """What was actually bought, where the document says enough to tell.
+
+    Only worth having where the second level lumps unlike things together:
+    Supplies covers both a sack of rice and a kilo of coffee beans, and
+    Construction Materials covers cement and light switches alike.
+    """
+
+    # Operations / Supplies
+    KITCHEN_FOOD = "Kitchen/Food"
+    BAR_DRINKS = "Bar/Drinks"
+    PACKAGING = "Packaging"
+    CLEANING = "Cleaning"
+    GAS_FUEL = "Gas/Fuel"
+
+    # Construction / Construction Materials
+    CEMENT_AGGREGATE = "Cement/Aggregate"
+    WOOD = "Wood"
+    STEEL = "Steel"
+    ELECTRICAL = "Electrical"
+    PLUMBING = "Plumbing"
+    PAINT = "Paint"
+    TILES_STONE = "Tiles/Stone"
+    GLASS = "Glass"
+    ROOFING = "Roofing"
+
+
+# Deliberately sparse. A third level is only offered where it answers a real
+# question, and is left empty everywhere else rather than inventing detail the
+# document does not carry.
+ALLOWED_CATEGORY_3: dict[Category2, frozenset[Category3]] = {
+    Category2.SUPPLIES: frozenset(
+        {
+            Category3.KITCHEN_FOOD,
+            Category3.BAR_DRINKS,
+            Category3.PACKAGING,
+            Category3.CLEANING,
+            Category3.GAS_FUEL,
+        }
+    ),
+    Category2.CONSTRUCTION_MATERIALS: frozenset(
+        {
+            Category3.CEMENT_AGGREGATE,
+            Category3.WOOD,
+            Category3.STEEL,
+            Category3.ELECTRICAL,
+            Category3.PLUMBING,
+            Category3.PAINT,
+            Category3.TILES_STONE,
+            Category3.GLASS,
+            Category3.ROOFING,
+        }
+    ),
+}
+
+
 def is_allowed_pair(category_1: Category1, category_2: Category2) -> bool:
     return category_2 in ALLOWED_PAIRS[category_1]
+
+
+def allowed_category_3(category_2: Category2) -> frozenset[Category3]:
+    """Empty for most categories, which means the third level stays blank."""
+    return ALLOWED_CATEGORY_3.get(category_2, frozenset())
+
+
+def is_allowed_detail(category_2: Category2, category_3: Category3 | None) -> bool:
+    """None is always allowed: the detail is optional, never invented."""
+    if category_3 is None:
+        return True
+    return category_3 in allowed_category_3(category_2)
 
 
 def normalise_legacy_category_2(value: str, category_1: Category1) -> Category2 | None:
