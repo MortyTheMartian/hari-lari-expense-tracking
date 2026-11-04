@@ -24,7 +24,7 @@ from .sheets import (
     build_stores,
     service_account_email,
 )
-from .telegram import Message, TelegramClient
+from .telegram import Message, TelegramClient, supports_permalinks
 
 
 def _configure_logging(verbose: bool) -> None:
@@ -233,11 +233,15 @@ def _config(settings: Settings) -> int:
         "set" if settings.telegram_webhook_secret else "",
         "only needed once deployed",
     )
-    show(
-        "group chat id",
-        settings.telegram_group_chat_id,
-        "run `poll` and send a message; the id is printed",
-    )
+    group = settings.telegram_group_chat_id
+    show("group chat id", group, "run `poll` and send a message; the id is printed")
+    if group is not None and not supports_permalinks(group):
+        print(
+            f"  {'':<20} ^ a basic group, so expenses get no link back to their\n"
+            f"  {'':<20}   photo. Converting it to a supergroup creates those\n"
+            f"  {'':<20}   links, and changes this id, so do it before expenses\n"
+            f"  {'':<20}   pile up."
+        )
     show(
         "owner chat id",
         settings.telegram_owner_chat_id,

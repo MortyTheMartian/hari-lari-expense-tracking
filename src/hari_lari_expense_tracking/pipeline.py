@@ -60,6 +60,12 @@ class ExpensePipeline:
         if message is None:
             return Outcome(Action.IGNORED, "update carries no message")
 
+        # Checked before the chat filter, because this is precisely the message
+        # saying the configured chat id has just become the wrong one.
+        migrated_to = message.migrated_to
+        if migrated_to is not None:
+            return await self._report_migration(message, migrated_to)
+
         if not self._is_watched_chat(message):
             return Outcome(Action.IGNORED, f"chat {message.chat.id} is not the expense group")
 
@@ -192,6 +198,28 @@ class ExpensePipeline:
             expense_id=created.expense_id,
             message_url=url,
         )
+
+    async def _report_migration(self, message: Message, migrated_to: int) -> Outcome:
+        """Say loudly that the group id changed, because nothing else will.
+
+        After a migration the old id receives nothing, so a bot still watching
+        it looks healthy and silently stops recording expenses.
+        """
+        detail = f"the group is now chat {migrated_to}; put it in TELEGRAM_GROUP_CHAT_ID"
+        log.warning("%s (was %s)", detail, message.chat.id)
+        owner = self._settings.telegram_owner_chat_id
+        if owner is not None:
+            try:
+                await self._telegram.send_message(
+                    owner,
+                    "The expense group became a supergroup, so its id changed.\n\n"
+                    f"New id: {migrated_to}\n\n"
+                    "Set TELEGRAM_GROUP_CHAT_ID to that and restart me, or I will "
+                    "not see any more expenses.",
+                )
+            except Exception:
+                log.exception("could not tell the owner about the migration")
+        return await self._remember(message, Action.CHAT_MIGRATED, detail)
 
     async def _ask_human(
         self,

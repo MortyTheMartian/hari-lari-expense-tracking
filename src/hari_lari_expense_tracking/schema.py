@@ -92,6 +92,7 @@ class Action(StrEnum):
     DUPLICATE_EXPENSE = "duplicate expense"
     AWAITING_CLASSIFIER = "awaiting classifier"
     AWAITING_SHEET = "awaiting sheet"
+    CHAT_MIGRATED = "chat migrated"
 
 
 # --------------------------------------------------------------------------- #

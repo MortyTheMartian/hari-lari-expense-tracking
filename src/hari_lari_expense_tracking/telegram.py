@@ -64,6 +64,12 @@ class Message(_Incoming):
     photo: list[PhotoSize] = Field(default_factory=list)
     media_group_id: str | None = None
 
+    # Set on the service messages Telegram sends when a basic group becomes a
+    # supergroup. The chat id changes, so the configured one goes stale and the
+    # bot would otherwise go quietly deaf.
+    migrate_to_chat_id: int | None = None
+    migrate_from_chat_id: int | None = None
+
     @property
     def largest_photo(self) -> PhotoSize | None:
         """Telegram sends several sizes; the last is the largest it stored."""
@@ -75,6 +81,24 @@ class Message(_Incoming):
     def body(self) -> str:
         """The caption of a photo, or the text of a plain message."""
         return (self.caption or self.text or "").strip()
+
+    @property
+    def migrated_to(self) -> int | None:
+        """The chat id that replaces this one, when a migration is being reported."""
+        if self.migrate_to_chat_id is not None:
+            return self.migrate_to_chat_id
+        if self.migrate_from_chat_id is not None:
+            return self.chat.id
+        return None
+
+
+def supports_permalinks(chat_id: int) -> bool:
+    """Only supergroups and channels have linkable messages.
+
+    Their ids are the internal id behind a -100 prefix. A basic group has no
+    permalink at all, so an expense from one has no link back to its evidence.
+    """
+    return str(chat_id).startswith("-100")
 
 
 class Update(_Incoming):

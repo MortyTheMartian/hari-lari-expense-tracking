@@ -36,6 +36,7 @@ from .store import (
     MessageLog,
     MessageRecord,
 )
+from .telegram import supports_permalinks
 
 log = logging.getLogger(__name__)
 
@@ -93,14 +94,16 @@ _CHAT_ID_COLUMN = MESSAGE_LOG_COLUMNS.index("chat_id") + 1
 def telegram_message_url(chat_id: int, message_id: int) -> str | None:
     """A link back to the original message, which is the evidence.
 
-    Supergroup ids are the internal id prefixed with -100. Members of the group
-    can open the result, so the receipt stays viewable in its own thread with
-    its caption, and nothing has to be copied anywhere.
+    Members of the group can open the result, so the receipt stays viewable in
+    its own thread with its caption and nothing has to be copied anywhere.
+
+    None for a basic group, which has no permalinks at all. Converting the
+    group to a supergroup is what makes these links exist, and it changes the
+    chat id, so it is far better done before expenses accumulate.
     """
-    raw = str(chat_id)
-    if raw.startswith("-100"):
-        return f"https://t.me/c/{raw[4:]}/{message_id}"
-    return None
+    if not supports_permalinks(chat_id):
+        return None
+    return f"https://t.me/c/{str(chat_id)[4:]}/{message_id}"
 
 
 def _credentials(settings: Settings) -> Credentials:
