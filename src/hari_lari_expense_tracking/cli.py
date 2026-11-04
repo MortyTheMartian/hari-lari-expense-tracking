@@ -88,6 +88,7 @@ async def _poll(settings: Settings) -> int:
         print("Send something to the group; Ctrl-C to stop.")
 
         offset: int | None = None
+        announced: set[int] = set()
         while True:
             for update in await telegram.get_updates(offset=offset):
                 offset = update.update_id + 1
@@ -100,6 +101,26 @@ async def _poll(settings: Settings) -> int:
                     print(f"  {where} from {who}: FAILED {exc}")
                     continue
                 print(f"  {where} from {who}: {outcome}")
+                if message is not None:
+                    _announce_chat(settings, message, announced)
+
+
+def _announce_chat(settings: Settings, message: Message, announced: set[int]) -> None:
+    """Spell out the .env line for a chat id that is not configured yet.
+
+    Both ids can only be learned by receiving a message, so the moment one
+    arrives is the moment to say what to do with it.
+    """
+    chat_id = message.chat.id
+    if chat_id in announced:
+        return
+    announced.add(chat_id)
+    if message.chat.type == "private":
+        if settings.telegram_owner_chat_id is None:
+            print(f"      -> put TELEGRAM_OWNER_CHAT_ID={chat_id} in .env")
+    elif settings.telegram_group_chat_id is None:
+        title = message.chat.title or "this group"
+        print(f"      -> {title}: put TELEGRAM_GROUP_CHAT_ID={chat_id} in .env")
 
 
 async def _classify(settings: Settings, paths: list[str], caption: str, model: str | None) -> int:
@@ -189,6 +210,80 @@ def _costs(settings: Settings) -> int:
     return 0
 
 
+def _config(settings: Settings) -> int:
+    """Say what is configured, what is missing, and what to do about it.
+
+    A blank value in .env and a value that is simply absent look identical from
+    the outside, and both silently degrade rather than fail, so there has to be
+    one place that reports the truth.
+    """
+
+    def show(label: str, value: object, missing_hint: str = "") -> bool:
+        if value in (None, "", 0):
+            print(f"  {label:<20} MISSING    {missing_hint}")
+            return False
+        print(f"  {label:<20} {value}")
+        return True
+
+    print("Telegram")
+    token = settings.telegram_bot_token
+    show("bot token", f"set, {len(token)} chars" if token else "", "from @BotFather")
+    show(
+        "webhook secret",
+        "set" if settings.telegram_webhook_secret else "",
+        "only needed once deployed",
+    )
+    show(
+        "group chat id",
+        settings.telegram_group_chat_id,
+        "run `poll` and send a message; the id is printed",
+    )
+    show(
+        "owner chat id",
+        settings.telegram_owner_chat_id,
+        "send the bot /start in a private chat, then `poll` prints it",
+    )
+
+    print("\nClassifier")
+    has_key = show(
+        "api key",
+        "set" if settings.openai_api_key else "",
+        "photos are stored but not read",
+    )
+    rates = MODEL_RATES.get(settings.openai_model)
+    priced = f"${rates.input:g}/M in, ${rates.output:g}/M out" if rates else "no published rate"
+    print(f"  {'model':<20} {settings.openai_model}  ({priced})")
+    print(f"  {'reasoning effort':<20} {settings.openai_reasoning_effort}")
+    print(f"  {'confidence threshold':<20} {settings.confidence_threshold}")
+
+    print("\nSpreadsheet")
+    show("sheet id", settings.google_sheet_id, "from the spreadsheet URL")
+    if settings.google_service_account_json:
+        print(f"  {'credentials':<20} set from GOOGLE_SERVICE_ACCOUNT_JSON")
+    else:
+        show(
+            "credentials",
+            (
+                str(settings.google_service_account_file)
+                if settings.google_service_account_file.exists()
+                else ""
+            ),
+            f"expected {settings.google_service_account_file}",
+        )
+    email = service_account_email(settings)
+    if email:
+        print(f"  {'share sheet with':<20} {email}")
+
+    print()
+    if settings.has_sheet:
+        print(f"Expenses go to the spreadsheet, tabs {EXPENSES_TAB} and {MESSAGE_LOG_TAB}.")
+    else:
+        print(f"Expenses go to {settings.expenses_path} until the spreadsheet is reachable.")
+    if not has_key:
+        print("Photos are stored but not classified until OPENAI_API_KEY is set.")
+    return 0
+
+
 def _init_sheet(settings: Settings) -> int:
     """Create the two tabs, and say what the sheet has to be shared with."""
     email = service_account_email(settings)
@@ -251,6 +346,7 @@ def main(argv: list[str] | None = None) -> int:
     classify.add_argument("--model", default=None, help="override OPENAI_MODEL for this run")
 
     commands.add_parser("costs", help="add up what the message log says we have spent")
+    commands.add_parser("config", help="what is configured and what is missing")
     commands.add_parser("init-sheet", help="create the Expenses and MessageLog tabs")
 
     set_webhook = commands.add_parser("set-webhook", help="point Telegram at a deployed URL")
@@ -263,6 +359,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "costs":
         return _costs(settings)
+    if args.command == "config":
+        return _config(settings)
     if args.command == "init-sheet":
         return _init_sheet(settings)
 
