@@ -1,3 +1,5 @@
+import os
+
 import pytest
 
 from hari_lari_expense_tracking.categories import Category1, Category2
@@ -73,6 +75,25 @@ class FakeClassifier:
         return self.result
 
 
+@pytest.fixture(autouse=True)
+def seal_off_real_config(monkeypatch):
+    """Keep the developer's own .env out of every test.
+
+    Settings fills anything a test leaves unset from .env, so once that file
+    was complete the suite picked up the real spreadsheet and the real API key
+    and went looking for a MessageLog tab in live data. Tests must not be able
+    to reach either, whatever a fixture forgets to override.
+    """
+    monkeypatch.setitem(Settings.model_config, "env_file", None)
+    leaky = [
+        name
+        for name in os.environ
+        if name.startswith(("TELEGRAM_", "OPENAI_", "GOOGLE_", "EXPENSE_"))
+    ]
+    for name in leaky:
+        monkeypatch.delenv(name, raising=False)
+
+
 @pytest.fixture
 def settings(tmp_path) -> Settings:
     return Settings(
@@ -81,6 +102,8 @@ def settings(tmp_path) -> Settings:
         telegram_group_chat_id=GROUP_CHAT_ID,
         telegram_owner_chat_id=OWNER_CHAT_ID,
         data_dir=tmp_path,
+        google_sheet_id="",
+        google_service_account_file=tmp_path / "no-such-key.json",
     )
 
 

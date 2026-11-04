@@ -315,21 +315,24 @@ def service_account_email(settings: Settings) -> str | None:
         return None
 
 
-def build_stores(settings: Settings) -> tuple[MessageLog, ExpenseStore]:
+def build_stores(settings: Settings, *, local: bool = False) -> tuple[MessageLog, ExpenseStore]:
     """The spreadsheet when it is configured, local files otherwise.
 
     Falling back rather than failing keeps the bot usable while the Google
-    Cloud side is still being set up.
+    Cloud side is still being set up. Pass local=True to stay off the
+    spreadsheet deliberately, which is how a real receipt can be run through
+    the whole pipeline without putting a row in front of anyone.
     """
-    if settings.has_sheet:
-        workbook = SheetsWorkbook.open(settings)
-        return SheetsMessageLog(workbook), SheetsExpenseStore(workbook)
-    log.warning(
-        "not using the spreadsheet (%s); writing to %s and %s instead",
-        settings.missing_for_sheet,
-        settings.message_log_path,
-        settings.expenses_path,
-    )
+    if not local:
+        if settings.has_sheet:
+            workbook = SheetsWorkbook.open(settings)
+            return SheetsMessageLog(workbook), SheetsExpenseStore(workbook)
+        log.warning(
+            "not using the spreadsheet (%s); writing to %s and %s instead",
+            settings.missing_for_sheet,
+            settings.message_log_path,
+            settings.expenses_path,
+        )
     return (
         JsonlMessageLog(settings.message_log_path),
         JsonlExpenseStore(settings.expenses_path),

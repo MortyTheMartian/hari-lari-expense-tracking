@@ -66,7 +66,7 @@ def _describe_chat(message: Message | None) -> str:
     return f"chat {message.chat.id} ({title})" if title else f"chat {message.chat.id}"
 
 
-async def _poll(settings: Settings) -> int:
+async def _poll(settings: Settings, local: bool) -> int:
     """Long-poll for updates and run each one through the pipeline."""
     async with TelegramClient(settings.telegram_bot_token) as telegram:
         info = await telegram.get_webhook_info()
@@ -75,7 +75,7 @@ async def _poll(settings: Settings) -> int:
             print("Run `expense-bot delete-webhook` first.")
             return 1
 
-        message_log, expenses = build_stores(settings)
+        message_log, expenses = build_stores(settings, local=local)
         pipeline = ExpensePipeline(
             telegram,
             message_log,
@@ -85,6 +85,12 @@ async def _poll(settings: Settings) -> int:
         )
         watching = settings.telegram_group_chat_id or "every chat (no group id set yet)"
         print(f"Polling. Watching: {watching}. Photos go to {settings.photo_dir}/")
+        # Said before the first message rather than after, because by then a
+        # row is already in the spreadsheet.
+        if local or not settings.has_sheet:
+            print(f"Expenses go to {settings.expenses_path}. The spreadsheet is untouched.")
+        else:
+            print(f"Expenses go to the SPREADSHEET, tab {EXPENSES_TAB}. Use --local to test.")
         print("Send something to the group; Ctrl-C to stop.")
 
         offset: int | None = None
@@ -347,7 +353,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("-v", "--verbose", action="store_true")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("whoami", help="check the token, privacy mode and webhook")
-    commands.add_parser("poll", help="watch the group locally, without a public URL")
+    poll = commands.add_parser("poll", help="watch the group locally, without a public URL")
+    poll.add_argument(
+        "--local",
+        action="store_true",
+        help="write expenses to data/ and leave the spreadsheet alone",
+    )
 
     classify = commands.add_parser("classify", help="classify image files from disk")
     classify.add_argument("paths", nargs="+", help="image files, e.g. data/photos/*.jpg")
@@ -375,7 +386,7 @@ def main(argv: list[str] | None = None) -> int:
 
     handlers = {
         "whoami": lambda: _whoami(settings),
-        "poll": lambda: _poll(settings),
+        "poll": lambda: _poll(settings, args.local),
         "classify": lambda: _classify(settings, args.paths, args.caption, args.model),
         "set-webhook": lambda: _set_webhook(settings, args.url),
         "delete-webhook": lambda: _delete_webhook(settings),
