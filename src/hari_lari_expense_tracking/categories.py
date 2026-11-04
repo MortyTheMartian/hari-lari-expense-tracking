@@ -86,6 +86,7 @@ ALLOWED_PAIRS: dict[Category1, frozenset[Category2]] = {
         Category2.CASH_MANAGEMENT,
         Category2.OFFICE_ADMIN,
         Category2.IT_SERVICES,
+        Category2.EVENTS,
     },
     Category1.MARKETING: _SHARED
     | {
@@ -99,8 +100,17 @@ ALLOWED_PAIRS: dict[Category1, frozenset[Category2]] = {
     Category1.OTHER: _SHARED,
 }
 
-# Old spreadsheet value -> current value. Keys are matched case-insensitively
-# after collapsing whitespace.
+# Some old values mean different things depending on their top-level category:
+# under Construction, "Salary" is the build crew and their kasbon advances, while
+# under Operations it is the cafe staff. These are checked first.
+LEGACY_BY_CATEGORY: dict[tuple[Category1, str], Category2] = {
+    (Category1.CONSTRUCTION, "salary"): Category2.CONSTRUCTION_LABOUR,
+    (Category1.CONSTRUCTION, "staff salary"): Category2.CONSTRUCTION_LABOUR,
+    (Category1.CONSTRUCTION, "payroll / salary"): Category2.CONSTRUCTION_LABOUR,
+}
+
+# Old spreadsheet value -> current value, regardless of top-level category. Keys
+# are matched case-insensitively after collapsing whitespace.
 LEGACY_CATEGORY_2: dict[str, Category2] = {
     "construction materials and tools": Category2.CONSTRUCTION_MATERIALS,
     "roof material": Category2.CONSTRUCTION_MATERIALS,
@@ -125,16 +135,25 @@ LEGACY_CATEGORY_2: dict[str, Category2] = {
 }
 
 
-def normalise_legacy_category_2(value: str) -> Category2 | None:
-    """Map a value from the original spreadsheet onto the current vocabulary."""
-    key = " ".join(value.split()).casefold()
-    if key in LEGACY_CATEGORY_2:
-        return LEGACY_CATEGORY_2[key]
-    for current in Category2:
-        if current.value.casefold() == key:
-            return current
-    return None
-
-
 def is_allowed_pair(category_1: Category1, category_2: Category2) -> bool:
     return category_2 in ALLOWED_PAIRS[category_1]
+
+
+def normalise_legacy_category_2(value: str, category_1: Category1) -> Category2 | None:
+    """Map a value from the original spreadsheet onto the current vocabulary.
+
+    Returns None when the value has no counterpart, which is the case for the
+    descriptions that leaked into the category column. The result is always a
+    legal pair with `category_1`, so a mapping that would place a sub-category
+    under the wrong top-level category yields None rather than a bad row.
+    """
+    key = " ".join(value.split()).casefold()
+    candidate = LEGACY_BY_CATEGORY.get((category_1, key)) or LEGACY_CATEGORY_2.get(key)
+    if candidate is None:
+        for current in Category2:
+            if current.value.casefold() == key:
+                candidate = current
+                break
+    if candidate is None or not is_allowed_pair(category_1, candidate):
+        return None
+    return candidate

@@ -121,24 +121,43 @@ def test_chatter_needs_no_expense():
 
 
 @pytest.mark.parametrize(
-    ("legacy", "expected"),
+    ("legacy", "category_1", "expected"),
     [
-        ("Payroll / Salary", Category2.STAFF_SALARY),
-        ("Salary", Category2.STAFF_SALARY),
-        ("Staff Salary", Category2.STAFF_SALARY),
-        ("Space FIt Out", Category2.SPACE_FIT_OUT),
-        ("Construction Tools", Category2.TOOLS_EQUIPMENT),
-        ("Tools", Category2.TOOLS_EQUIPMENT),
-        ("Equipment", Category2.TOOLS_EQUIPMENT),
-        ("Electricity", Category2.UTILITIES_SERVICES),
-        ("Kitchen Fit Out", Category2.BAR_KITCHEN_FIT_OUT),
-        ("??", Category2.UNCATEGORISED),
-        ("admin/office supplies", Category2.OFFICE_ADMIN),
+        ("Space FIt Out", Category1.CONSTRUCTION, Category2.SPACE_FIT_OUT),
+        ("Construction Tools", Category1.CONSTRUCTION, Category2.TOOLS_EQUIPMENT),
+        ("Tools", Category1.CONSTRUCTION, Category2.TOOLS_EQUIPMENT),
+        ("Equipment", Category1.CONSTRUCTION, Category2.TOOLS_EQUIPMENT),
+        ("Electricity", Category1.CONSTRUCTION, Category2.UTILITIES_SERVICES),
+        ("Kitchen Fit Out", Category1.CONSTRUCTION, Category2.BAR_KITCHEN_FIT_OUT),
+        ("Construction Waste", Category1.CONSTRUCTION, Category2.WASTE_DISPOSAL),
+        ("??", Category1.CONSTRUCTION, Category2.UNCATEGORISED),
+        ("Construction", Category1.CONSTRUCTION, Category2.UNCATEGORISED),
+        ("admin/office supplies", Category1.OPERATIONS, Category2.OFFICE_ADMIN),
+        ("Utilities & services", Category1.OPERATIONS, Category2.UTILITIES_SERVICES),
+        ("Food", Category1.OPERATIONS, Category2.STAFF_EXPENSES),
+        ("Direct Event Costs", Category1.OPERATIONS, Category2.EVENTS),
+        ("Content Creation", Category1.MARKETING, Category2.SOCIAL_MEDIA),
+        ("Lease", Category1.RENT, Category2.LEASE),
     ],
 )
-def test_legacy_spreadsheet_values_map_onto_the_current_vocabulary(legacy, expected):
-    assert normalise_legacy_category_2(legacy) == expected
+def test_legacy_spreadsheet_values_map_onto_the_current_vocabulary(legacy, category_1, expected):
+    assert normalise_legacy_category_2(legacy, category_1) == expected
+
+
+@pytest.mark.parametrize("legacy", ["Salary", "Staff Salary", "Payroll / Salary"])
+def test_salary_means_the_build_crew_under_construction_and_staff_elsewhere(legacy):
+    assert (
+        normalise_legacy_category_2(legacy, Category1.CONSTRUCTION) == Category2.CONSTRUCTION_LABOUR
+    )
+    assert normalise_legacy_category_2(legacy, Category1.OPERATIONS) == Category2.STAFF_SALARY
 
 
 def test_a_description_that_leaked_into_the_category_column_does_not_map():
-    assert normalise_legacy_category_2("Domain www.harilari.com for two years") is None
+    assert (
+        normalise_legacy_category_2("Domain www.harilari.com for two years", Category1.MARKETING)
+        is None
+    )
+
+
+def test_a_mapping_that_would_cross_top_level_categories_yields_nothing():
+    assert normalise_legacy_category_2("Supplies", Category1.RENT) is None
