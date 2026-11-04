@@ -23,6 +23,13 @@ from .schema import DocumentType, ExpenseRecord, ExtractedExpense, round_up_to_k
 
 DATE_WINDOW = timedelta(days=7)
 
+# A bill and the transfer reimbursing it name different parties by design: the
+# shop sold the fruit, a staff member was paid back for buying it. So the names
+# cannot be required to agree, and the amount and date carry the match alone.
+# That is weaker evidence, so it is given a tighter window; reimbursements here
+# happen within a day or two, while a supplier's invoice may be paid later.
+REIMBURSEMENT_WINDOW = timedelta(days=3)
+
 # A bill total and the transfer that settles it can differ by rounding or a
 # small fee. Close but unequal is a question, never an automatic match.
 TOLERANCE_K_IDR = 2
@@ -57,11 +64,11 @@ def _amount_k(incoming: ExtractedExpense) -> int | None:
     return None if exact is None else round_up_to_k_idr(exact)
 
 
-def _within_window(left: date | None, right: date | None) -> bool:
+def _within_window(left: date | None, right: date | None, window: timedelta) -> bool:
     """An undated document cannot be ruled in or out on its date."""
     if left is None or right is None:
         return True
-    return abs(left - right) <= DATE_WINDOW
+    return abs(left - right) <= window
 
 
 def find_match(
@@ -104,29 +111,43 @@ def find_match(
             candidates=list(existing),
         )
 
-    same_party = [
+    # Agreeing on a name is corroboration, not a requirement, so it decides how
+    # far apart the dates may be rather than whether to look at all.
+    agreeing = {
+        candidate.expense_id
+        for candidate in existing
+        if any(recipients.same(party, incoming.recipient) for party in candidate.parties)
+    }
+    nearby = [
         candidate
         for candidate in existing
-        if recipients.same(candidate.recipient, incoming.recipient)
-        and _within_window(candidate.expense_date, incoming_date)
+        if _within_window(
+            candidate.expense_date,
+            incoming_date,
+            DATE_WINDOW if candidate.expense_id in agreeing else REIMBURSEMENT_WINDOW,
+        )
     ]
-    equal = [c for c in same_party if c.amount_k_idr == incoming_k]
-    close = [
-        c
-        for c in same_party
-        if c.amount_k_idr != incoming_k and abs(c.amount_k_idr - incoming_k) <= TOLERANCE_K_IDR
-    ]
+    equal = [c for c in nearby if c.amount_k_idr == incoming_k]
 
     if document_type is DocumentType.TRANSFER_RECEIPT:
-        decision = _match_transfer(incoming_k, equal)
+        decision = _match_transfer(equal, agreeing)
     elif document_type is DocumentType.BILL:
-        decision = _match_bill(equal)
+        decision = _match_bill(equal, agreeing)
     else:
         decision = None
 
     if decision is not None:
         return decision
 
+    # Only worth raising for a party we recognise. Two unrelated expenses a few
+    # thousand rupiah apart are not a question anyone wants to be asked.
+    close = [
+        c
+        for c in nearby
+        if c.expense_id in agreeing
+        and c.amount_k_idr != incoming_k
+        and abs(c.amount_k_idr - incoming_k) <= TOLERANCE_K_IDR
+    ]
     if close:
         nearest = min(close, key=lambda c: abs(c.amount_k_idr - incoming_k))
         return Match(
@@ -136,27 +157,38 @@ def find_match(
             candidates=close,
         )
 
-    return Match(MatchKind.NEW, "nothing on file matches this recipient, amount and date")
+    return Match(MatchKind.NEW, "nothing on file matches this amount and date")
 
 
-def _match_transfer(incoming_k: int, equal: list[ExpenseRecord]) -> Match | None:
+def _how_matched(candidate: ExpenseRecord, agreeing: set[str]) -> str:
+    """Why a candidate was believed, which is worth saying in the log."""
+    if candidate.expense_id in agreeing:
+        return "same recipient and amount"
+    return "same amount and date, paid to someone else, so a reimbursement"
+
+
+def _match_transfer(equal: list[ExpenseRecord], agreeing: set[str]) -> Match | None:
     """A receipt completes a bill we are holding, or raises a question."""
     awaiting = [c for c in equal if not c.has_transfer]
     if len(awaiting) == 1:
+        one = awaiting[0]
         return Match(
             MatchKind.ENRICH,
-            f"settles {awaiting[0].expense_id}, which had a bill but no transfer",
-            expense=awaiting[0],
+            f"settles {one.expense_id}, which had a bill but no transfer "
+            f"({_how_matched(one, agreeing)})",
+            expense=one,
         )
     if len(awaiting) > 1:
         return Match(
             MatchKind.ASK,
-            f"{len(awaiting)} unpaid expenses have this recipient and amount, "
+            f"{len(awaiting)} unpaid expenses have this amount and date, "
             "so which one this receipt settles is not clear",
             candidates=awaiting,
         )
 
-    settled = [c for c in equal if c.has_transfer]
+    # Restricted to a party we recognise. A transfer that merely costs the same
+    # as an unrelated settled expense is not worth a question.
+    settled = [c for c in equal if c.has_transfer and c.expense_id in agreeing]
     if settled:
         return Match(
             MatchKind.ASK,
@@ -168,23 +200,25 @@ def _match_transfer(incoming_k: int, equal: list[ExpenseRecord]) -> Match | None
     return None
 
 
-def _match_bill(equal: list[ExpenseRecord]) -> Match | None:
+def _match_bill(equal: list[ExpenseRecord], agreeing: set[str]) -> Match | None:
     """A bill completes a transfer we have, or may be the same bill again."""
     awaiting = [c for c in equal if not c.has_bill]
     if len(awaiting) == 1:
+        one = awaiting[0]
         return Match(
             MatchKind.ENRICH,
-            f"documents {awaiting[0].expense_id}, which had a transfer but no bill",
-            expense=awaiting[0],
+            f"documents {one.expense_id}, which had a transfer but no bill "
+            f"({_how_matched(one, agreeing)})",
+            expense=one,
         )
     if len(awaiting) > 1:
         return Match(
             MatchKind.ASK,
-            f"{len(awaiting)} expenses have this recipient and amount and no bill yet",
+            f"{len(awaiting)} expenses have this amount and date and no bill yet",
             candidates=awaiting,
         )
 
-    documented = [c for c in equal if c.has_bill]
+    documented = [c for c in equal if c.has_bill and c.expense_id in agreeing]
     if documented:
         # Bills carry no reference number, so an identical second bill cannot be
         # told apart from two identical purchases on one day, which does happen

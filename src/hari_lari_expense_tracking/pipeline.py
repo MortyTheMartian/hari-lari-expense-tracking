@@ -169,7 +169,7 @@ class ExpensePipeline:
             )
 
         if match.kind is MatchKind.ENRICH and match.expense is not None:
-            merged = merge_evidence(match.expense, incoming, document_type, url)
+            merged = merge_evidence(match.expense, incoming, document_type, url, self._recipients)
             await self._expenses.update_expense(merged)
             return await self._remember(
                 message,
@@ -186,13 +186,14 @@ class ExpensePipeline:
             document_type,
             self._recipients,
             message_url=url,
+            received_on=message.received_on,
             review_status=ReviewStatus.AUTO_CONFIRMED,
         )
         await self._expenses.append_expense(created)
         return await self._remember(
             message,
             Action.CREATED_EXPENSE,
-            f"{created.expense_id}: {created.amount_k_idr} k IDR to {created.recipient}",
+            f"{created.expense_id}: {created.amount_k_idr} k IDR to {created.vendor}",
             photo_path,
             result=result,
             expense_id=created.expense_id,
@@ -268,7 +269,7 @@ class ExpensePipeline:
                 "",
                 f"Date      : {expense.document_date or 'not legible'}",
                 f"Amount    : {expense.amount:,.0f} {expense.currency.value}",
-                f"Recipient : {expense.recipient or 'not legible'}",
+                f"Paid to   : {expense.recipient or 'not legible'}",
                 f"Category  : {expense.category_1.value} / {expense.category_2.value}",
                 f"For       : {expense.description}",
             ]
@@ -277,7 +278,7 @@ class ExpensePipeline:
             for candidate in match.candidates[:3]:
                 lines.append(
                     f"  {candidate.expense_id}  {candidate.expense_date or 'undated'}  "
-                    f"{candidate.amount_k_idr} k IDR  {candidate.recipient}  "
+                    f"{candidate.amount_k_idr} k IDR  {' / '.join(candidate.parties)}  "
                     f"({candidate.doc_status.value})"
                 )
         if message.body:

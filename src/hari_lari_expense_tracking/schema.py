@@ -7,7 +7,7 @@ given a default, and it rejects numeric bounds and string formats, so dates
 arrive as plain strings and are parsed here instead.
 """
 
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 from enum import StrEnum
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -101,6 +101,10 @@ class Action(StrEnum):
 
 IDR_PER_K = 1000
 
+# Bali, which has no daylight saving. Telegram timestamps are UTC, and a bill
+# sent over breakfast would otherwise be filed under the previous day.
+LOCAL_TZ = timezone(timedelta(hours=8), "WITA")
+
 
 def round_up_to_k_idr(amount_idr: int) -> int:
     """Convert rupiah to the sheet's k IDR unit, always rounding up.
@@ -193,7 +197,12 @@ class ExpenseRecord(BaseModel):
     category_1: Category1
     category_2: Category2
     description: str
-    recipient: str
+    # Split because a bill and the transfer settling it name different parties:
+    # the shop supplied the goods, a staff member fronted the cash. Keeping both
+    # means neither document has to overwrite the other, and reimbursed_to stays
+    # empty for the ordinary case of paying a supplier directly.
+    vendor: str
+    reimbursed_to: str = ""
     amount_k_idr: int
     amount_idr_exact: int | None
     currency: Currency
@@ -208,6 +217,11 @@ class ExpenseRecord(BaseModel):
 
     # Where the row sits in the sheet. Not a column; needed to update in place.
     row_number: int | None = Field(default=None, exclude=True)
+
+    @property
+    def parties(self) -> tuple[str, ...]:
+        """Every name on the row, since a document may match either of them."""
+        return tuple(name for name in (self.vendor, self.reimbursed_to) if name)
 
     @property
     def has_bill(self) -> bool:

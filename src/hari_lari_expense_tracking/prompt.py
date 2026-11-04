@@ -112,6 +112,10 @@ a truncated name is normal and correct; do not complete it, correct its spelling
 expand initials. For a shop or marketplace, use the business name, such as Tokopedia or
 Shopee.
 
+A transfer often reimburses a member of staff who paid a shop out of their own pocket,
+so the payee may be a person while the bill names a business. That is expected. Report
+whoever the document in front of you names and do not try to reconcile the two.
+
 ## Transaction id
 
 On a transfer receipt, find the reference that identifies the payment uniquely, labelled

@@ -8,10 +8,13 @@ Telegram sends far more fields than are modelled here, so the models ignore
 what they do not know rather than failing on a new API version.
 """
 
+from datetime import datetime
 from typing import Any, Self
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field
+
+from .schema import LOCAL_TZ
 
 API_ROOT = "https://api.telegram.org"
 
@@ -69,6 +72,13 @@ class Message(_Incoming):
     # bot would otherwise go quietly deaf.
     migrate_to_chat_id: int | None = None
     migrate_from_chat_id: int | None = None
+
+    @property
+    def received_on(self) -> date:
+        """The day this arrived, in Bali time, for an expense with no receipt."""
+        if not self.date:
+            return datetime.now(LOCAL_TZ).date()
+        return datetime.fromtimestamp(self.date, LOCAL_TZ).date()
 
     @property
     def largest_photo(self) -> PhotoSize | None:

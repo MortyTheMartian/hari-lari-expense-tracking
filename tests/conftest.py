@@ -142,7 +142,10 @@ def make_update(
     """A Telegram update shaped the way the real API sends one."""
     message: dict = {
         "message_id": message_id,
-        "date": 1793000000,
+        # 2026-11-04 14:30 in Bali, the same day the fixture documents carry.
+        # A bill with no receipt is dated by the day it reached the group, so a
+        # message date adrift from the document date makes the two unmatchable.
+        "date": 1793773800,
         "chat": {"id": chat_id, "type": "supergroup", "title": "Hari Lari Expenses"},
         "from": {
             "id": 555,

@@ -172,7 +172,7 @@ async def _classify(settings: Settings, paths: list[str], caption: str, model: s
                 from .schema import round_up_to_k_idr
 
                 print(f"  k IDR      : {round_up_to_k_idr(expense.amount_idr)}")
-            print(f"  recipient  : {expense.recipient}")
+            print(f"  paid to    : {expense.recipient}")
             print(f"  category   : {expense.category_1.value} / {expense.category_2.value}")
             print(f"  for        : {expense.description}")
             print(f"  txn id     : {expense.transfer_txn_id}")

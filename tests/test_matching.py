@@ -37,7 +37,8 @@ def record(
     expense_id: str = "exp_20261104_aaa111",
     *,
     amount_k_idr: int = 103,
-    recipient: str = "I Wayan Test",
+    vendor: str = "I Wayan Test",
+    reimbursed_to: str = "",
     expense_date: date | None = date(2026, 11, 4),
     doc_status: DocStatus = DocStatus.BILL_ONLY,
     transfer_txn_id: str | None = None,
@@ -48,7 +49,8 @@ def record(
         category_1=Category1.CONSTRUCTION,
         category_2=Category2.CONSTRUCTION_MATERIALS,
         description="cement and sand",
-        recipient=recipient,
+        vendor=vendor,
+        reimbursed_to=reimbursed_to,
         amount_k_idr=amount_k_idr,
         amount_idr_exact=amount_k_idr * 1000,
         currency=Currency.IDR,
@@ -89,7 +91,7 @@ def test_a_transaction_id_outranks_a_different_amount_and_recipient(recipients):
     existing = [
         record(
             amount_k_idr=999,
-            recipient="Someone Else Entirely",
+            vendor="Someone Else Entirely",
             expense_date=date(2026, 1, 1),
             doc_status=DocStatus.TRANSFER_ONLY,
             transfer_txn_id="TRX-9981",
@@ -187,7 +189,7 @@ def test_a_payment_long_after_the_bill_is_treated_as_separate(recipients):
 
 
 def test_a_name_truncated_by_the_bank_app_matches_the_full_one(recipients):
-    existing = [record(recipient="Recipient Two Example Aaa Bbbb", doc_status=DocStatus.BILL_ONLY)]
+    existing = [record(vendor="Recipient Two Example Aaa Bbbb", doc_status=DocStatus.BILL_ONLY)]
 
     result = match(
         make_expense(recipient="Recipient Two Example Aaa", transfer_txn_id="TRX-1"),
@@ -200,7 +202,7 @@ def test_a_name_truncated_by_the_bank_app_matches_the_full_one(recipients):
 
 
 def test_a_known_misspelling_matches_through_the_alias_file(recipients):
-    existing = [record(recipient="Recipient One Example Aa", doc_status=DocStatus.BILL_ONLY)]
+    existing = [record(vendor="Recipient One Example Aa", doc_status=DocStatus.BILL_ONLY)]
 
     result = match(
         make_expense(recipient="Recipient One Example Ab", transfer_txn_id="TRX-1"),
@@ -212,39 +214,66 @@ def test_a_known_misspelling_matches_through_the_alias_file(recipients):
     assert result.kind is MatchKind.ENRICH
 
 
-def test_two_different_people_are_not_merged(recipients):
-    existing = [record(recipient="I Wayan Test", doc_status=DocStatus.BILL_ONLY)]
+@pytest.mark.parametrize(
+    ("left", "right"),
+    [
+        ("I Wayan Test", "I Kadek Invented"),
+        # "Ni Wayan" begins many Balinese names, so a short shared prefix is
+        # not evidence; MIN_PREFIX exists for exactly this.
+        ("Ni Wayan", "Ni Wayan Example"),
+        # The old sheet has 13 rows whose recipient is just "?".
+        ("?", "?"),
+    ],
+)
+def test_names_that_do_not_confirm_each_other_are_not_treated_as_one_party(recipients, left, right):
+    """What a name settles, now that it no longer gates matching.
+
+    Agreement decides how far apart the dates may be and whether a payee is
+    recorded as a reimbursement, so these cases must still be told apart even
+    though amount and date can pair the documents anyway.
+    """
+    assert not recipients.same(left, right)
+
+
+def test_a_transfer_to_a_different_party_settles_the_bill_it_matches(recipients):
+    """The reimbursement case, which is the normal one here.
+
+    A bill from a shop and the transfer paying back the staff member who bought
+    the goods name different parties by design, so insisting the names agree
+    produced two rows for one expense: a fruit bill from TRIGUNA BUAH and a
+    269,000 transfer to NI WAYAN EXAMPLE.
+    """
+    existing = [record(vendor="TRIGUNA BUAH", amount_k_idr=269, doc_status=DocStatus.BILL_ONLY)]
 
     result = match(
-        make_expense(recipient="I Kadek Invented", transfer_txn_id="TRX-1"),
+        make_expense(recipient="NI WAYAN EXAMPLE", amount=269_000.0, transfer_txn_id="TRX-1"),
         DocumentType.TRANSFER_RECEIPT,
         existing,
         recipients,
     )
 
-    assert result.kind is MatchKind.NEW
+    assert result.kind is MatchKind.ENRICH
+    assert "reimbursement" in result.reason
 
 
-def test_a_short_shared_given_name_is_not_enough_to_match(recipients):
-    """ "Ni Wayan" starts many Balinese names and must not merge them."""
-    existing = [record(recipient="Ni Wayan", doc_status=DocStatus.BILL_ONLY)]
-
-    result = match(
-        make_expense(recipient="Ni Wayan Example", transfer_txn_id="TRX-1"),
-        DocumentType.TRANSFER_RECEIPT,
-        existing,
-        recipients,
-    )
-
-    assert result.kind is MatchKind.NEW
-
-
-def test_two_payments_with_no_recorded_recipient_are_not_assumed_equal(recipients):
-    """The old sheet has 13 rows whose recipient is just "?"."""
-    existing = [record(recipient="?", doc_status=DocStatus.BILL_ONLY)]
+def test_a_transfer_long_after_an_unrelated_bill_of_the_same_size_is_separate(recipients):
+    """Matching on amount alone is weaker, so it gets a tighter window."""
+    existing = [
+        record(
+            vendor="TRIGUNA BUAH",
+            amount_k_idr=269,
+            expense_date=date(2026, 11, 4),
+            doc_status=DocStatus.BILL_ONLY,
+        )
+    ]
 
     result = match(
-        make_expense(recipient="?", transfer_txn_id="TRX-1"),
+        make_expense(
+            recipient="NI WAYAN EXAMPLE",
+            document_date="2026-11-12",
+            amount=269_000.0,
+            transfer_txn_id="TRX-1",
+        ),
         DocumentType.TRANSFER_RECEIPT,
         existing,
         recipients,

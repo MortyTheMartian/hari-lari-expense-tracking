@@ -23,7 +23,7 @@ existing row instead of creating a competing one.
 4. The photo and caption go to the classifier, which answers in a strict JSON schema:
    is this an expense, is it a bill or a transfer receipt, and what are the fields.
 5. We look for an existing expense this document belongs to. A transfer receipt matches on
-   its transaction id; a bill matches on date, amount and recipient.
+   its transaction id; otherwise documents are matched on amount and date.
 6. We either create a row, enrich a row, or ask a human. Every outcome is written to the
    message log with the tokens it consumed.
 
@@ -138,8 +138,11 @@ documents, and each has a test pinning it down:
   is covered too.
 - **Dates are day-first.** `04/11/2026` is 4 November, and month names may be Indonesian.
 - **A transfer receipt names both parties.** `Penerima` is the payee and `Pengirim` is us,
-  so the labels decide who goes in `recipient`. Names truncated by the bank app are copied
-  as printed rather than completed, because that is what the sheet already holds.
+  so the labels decide who the document is reporting. Names truncated by the bank app are
+  copied as printed rather than completed, because that is what the sheet already holds.
+- **The payee is often not the vendor.** A transfer frequently reimburses a member of staff
+  who paid a shop out of their own pocket, which is why `vendor` and `reimbursed_to` are
+  separate columns and neither document has to overwrite the other.
 
 When the model cannot tell, it is told to answer `inconclusive` rather than guess, and
 anything below `CONFIDENCE_THRESHOLD` becomes a question instead of a row. A person
@@ -172,14 +175,20 @@ two references that differ at all are two payments. It only applies to documents
 actually evidence a payment, because a reference read off a bill is a misreading, and this
 rule overrides everything else.
 
-Failing that, a document is matched on **recipient, amount and date within a week**.
-Recipients are compared on a normalised prefix, because bank apps truncate names. A receipt
+Failing that, a document is matched on **amount and date**. The names are deliberately not
+required to agree, because in a reimbursement they cannot: the bill names the shop that sold
+the goods and the transfer names the member of staff who was paid back for buying them. A
+fruit bill from `TRIGUNA BUAH` and a 269,000 transfer to `NI WAYAN EXAMPLE` are one expense.
+
+So a name is corroboration rather than a gate, and it decides how far apart the dates may
+be: **a week** when the names agree, **three days** when the match rests on the amount
+alone. Names are compared on a normalised prefix, because bank apps truncate them. A receipt
 that matches a bill with no payment yet **completes** it; a bill that matches a payment with
 no bill yet does the same in reverse.
 
 Everything else is a **question**, and that is the point rather than a shortcoming:
 
-- Two unpaid bills with the same recipient and amount, so which one a receipt settles is
+- Two unpaid bills with the same amount and date, so which one a receipt settles is
   not knowable.
 - A second receipt for an expense that already has one, which is either an instalment or
   the same payment documented twice.
@@ -198,11 +207,12 @@ One row per expense in `Expenses`:
 | Column               | Type                                            | Written by                           |
 | -------------------- | ----------------------------------------------- | ------------------------------------ |
 | `expense_id`         | text                                            | us, the key the evidence hangs off   |
-| `expense_date`       | date                                            | classifier, from the document        |
+| `expense_date`       | date the money left the account                 | the transfer receipt, else the message date |
 | `category_1`         | Construction, Operations, Marketing, Rent, Other | classifier                          |
 | `category_2`         | controlled vocabulary, see `categories.py`      | classifier                           |
 | `description`        | text                                            | classifier                           |
-| `recipient`          | text, canonicalised                             | classifier plus `recipient_aliases`  |
+| `vendor`             | text, canonicalised                             | classifier plus `recipient_aliases`  |
+| `reimbursed_to`      | text, empty unless a reimbursement              | the transfer, once it matches a bill |
 | `amount_k_idr`       | integer, rounded up                             | us, from the exact rupiah            |
 | `amount_idr_exact`   | integer                                         | classifier, as printed               |
 | `currency`           | IDR, EUR, USD                                   | classifier                           |

@@ -4,11 +4,19 @@ These walk the journey the service is built around: a bill arrives, then days
 later the transfer receipt that settles it, and the two share one row.
 """
 
+from datetime import date
+
 import pytest
 
 from hari_lari_expense_tracking.pipeline import ExpensePipeline
 from hari_lari_expense_tracking.recipients import RecipientBook
-from hari_lari_expense_tracking.schema import Action, DocStatus, DocumentType, MessageKind
+from hari_lari_expense_tracking.schema import (
+    Action,
+    DocStatus,
+    DocumentType,
+    MessageKind,
+    PaymentMethod,
+)
 from hari_lari_expense_tracking.sheets import telegram_message_url
 from hari_lari_expense_tracking.store import JsonlExpenseStore, JsonlMessageLog
 from hari_lari_expense_tracking.telegram import Update
@@ -47,6 +55,76 @@ def result_for(document_type: DocumentType, **expense_overrides):
     )
 
 
+# --- a reimbursement, end to end --------------------------------------- #
+
+
+async def test_a_bill_then_the_transfer_reimbursing_it_make_one_row(telegram, settings, expenses):
+    """The first real case the service was given, which it got wrong.
+
+    A handwritten fruit bill from TRIGUNA BUAH dated 3 November, then a BCA
+    transfer of the same 269,000 to NI WAYAN EXAMPLE on the 4th, who had bought
+    the fruit. Two names, one expense. It filed two rows.
+    """
+    pipeline = build(
+        telegram,
+        settings,
+        FakeClassifier(
+            result_for(
+                DocumentType.BILL,
+                recipient="TRIGUNA BUAH",
+                document_date="2026-11-03",
+                amount=269_000.0,
+                description="mixed fruit",
+            )
+        ),
+        expenses,
+    )
+    bill = await send(pipeline, message_id=100)
+
+    pipeline._classify = FakeClassifier(
+        result_for(
+            DocumentType.TRANSFER_RECEIPT,
+            recipient="NI WAYAN EXAMPLE",
+            document_date="2026-11-04",
+            amount=269_000.0,
+            description="fruits",
+            transfer_txn_id="20261104CENAIDJA51023992027",
+        )
+    )
+    transfer = await send(pipeline, message_id=101)
+
+    assert bill.action is Action.CREATED_EXPENSE
+    assert transfer.action is Action.ENRICHED_EXPENSE
+
+    rows = await expenses.load_expenses()
+    assert len(rows) == 1
+    row = rows[0]
+    assert row.vendor == "TRIGUNA BUAH", "the bill says who sold the fruit"
+    assert row.reimbursed_to == "NI WAYAN EXAMPLE", "the transfer says who was paid back"
+    assert row.amount_k_idr == 269
+    assert row.doc_status is DocStatus.BILL_AND_TRANSFER
+    # The expense date is the bank outflow, which only the transfer knows.
+    assert row.expense_date == date(2026, 11, 4)
+    assert row.payment_method is PaymentMethod.BANK_TRANSFER
+    assert row.transfer_txn_id == "20261104CENAIDJA51023992027"
+
+
+async def test_paying_a_supplier_directly_leaves_reimbursed_to_empty(telegram, settings, expenses):
+    """Most expenses are not reimbursements, so the column must stay quiet."""
+    pipeline = build(
+        telegram,
+        settings,
+        FakeClassifier(result_for(DocumentType.TRANSFER_RECEIPT, recipient="Tokopedia")),
+        expenses,
+    )
+
+    await send(pipeline, message_id=100)
+
+    rows = await expenses.load_expenses()
+    assert rows[0].vendor == "Tokopedia"
+    assert rows[0].reimbursed_to == ""
+
+
 # --- a new expense ------------------------------------------------------ #
 
 
@@ -58,7 +136,7 @@ async def test_a_receipt_with_nothing_on_file_creates_a_row(telegram, settings, 
     assert outcome.action is Action.CREATED_EXPENSE
     rows = await expenses.load_expenses()
     assert len(rows) == 1
-    assert rows[0].recipient == "I Wayan Test"
+    assert rows[0].vendor == "I Wayan Test"
     assert rows[0].doc_status is DocStatus.TRANSFER_ONLY
 
 
