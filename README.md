@@ -32,8 +32,10 @@ becomes a direct message asking for a decision rather than a guess written to th
 
 ## Status
 
-Early. The data model (`categories.py`, `schema.py`) is in place and tested. The Telegram
-webhook, the classifier call, the Sheets writer and the matching logic are not yet written.
+The data model and the Telegram plumbing are in place and tested: messages arrive, the
+wrong ones are dropped for free, redeliveries are recognised, and photos are stored. The
+classifier, the Sheets writer and the bill-to-transfer matching are not yet written, so a
+photo currently ends at `awaiting classifier`.
 
 ## Setup
 
@@ -41,6 +43,7 @@ You need [uv](https://docs.astral.sh/uv/). It installs Python 3.13 and all depen
 
 ```bash
 uv sync
+cp .env.example .env   # then fill in the bot token
 ```
 
 ### The Telegram setting that decides whether any of this works
@@ -60,6 +63,29 @@ curl -s "https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/getMe"
 
 The bot also cannot start a conversation with you. Send it `/start` in a private chat once,
 so it is allowed to message you about expenses it is unsure about.
+
+## Running it
+
+Telegram only delivers to a public HTTPS URL, which a laptop does not have. Rather than
+run a tunnel, development uses long polling over the same pipeline and the same updates:
+
+```bash
+uv run expense-bot whoami   # token, privacy mode and webhook state
+uv run expense-bot poll     # watch the group, no public URL needed
+```
+
+With `TELEGRAM_GROUP_CHAT_ID` still blank, `poll` watches every chat and prints the chat id
+of whatever arrives, which is how you find the group's id. Fill it in afterwards so other
+chats are ignored. Every photo is saved to `data/photos/` and every message, expense or
+not, is appended to `data/message_log.jsonl`.
+
+Once deployed, point Telegram at the service and polling stops being available — Telegram
+will not do both:
+
+```bash
+uv run expense-bot set-webhook https://<your-cloud-run-host>/telegram/webhook
+uv run expense-bot delete-webhook   # to go back to polling
+```
 
 ## The sheet
 
@@ -90,6 +116,11 @@ next thousand, so 102,500 IDR becomes 103. The classifier reads the exact rupiah
 document and `round_up_to_k_idr` does the division, because asking a language model to do
 arithmetic is a needless source of error. `amount_idr_exact` keeps the real figure so the
 rounding stays auditable.
+
+Totals are in IDR only. There is no currency conversion anywhere in this service: a
+document in another currency, like the GoDaddy invoice in the existing history, is recorded
+with what it says and sent for review, because inventing an exchange rate would quietly
+move the totals.
 
 A second sheet, `MessageLog`, holds one row per message received, including the ones judged
 not to be expenses: the Telegram ids, the sender, the verdict, the confidence, which expense

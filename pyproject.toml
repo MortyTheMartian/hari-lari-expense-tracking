@@ -15,8 +15,12 @@ dependencies = [
     "httpx>=0.28.1",
     "openai>=2.9.0",
     "pydantic>=2.12.0",
+    "pydantic-settings>=2.12.0",
     "uvicorn[standard]>=0.38.0",
 ]
+
+[project.scripts]
+expense-bot = "hari_lari_expense_tracking.cli:main"
 
 [build-system]
 requires = ["hatchling"]
@@ -24,7 +28,9 @@ build-backend = "hatchling.build"
 
 [dependency-groups]
 dev = [
+    "httpx>=0.28.1",
     "pytest>=9.2.0",
+    "pytest-asyncio>=1.3.0",
     "ruff>=0.17.3",
 ]
 
@@ -36,3 +42,5 @@ select = ["E", "F", "I", "B", "UP"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"

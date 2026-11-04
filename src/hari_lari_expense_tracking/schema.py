@@ -45,6 +45,14 @@ class PaymentMethod(StrEnum):
 
 
 class Currency(StrEnum):
+    """The currency printed on the document.
+
+    The sheet totals in IDR only; there is no conversion anywhere in this
+    service. A document in another currency is recorded with what it says and
+    sent for review, because inventing an exchange rate would quietly change
+    the totals.
+    """
+
     IDR = "IDR"
     EUR = "EUR"
     USD = "USD"
@@ -73,6 +81,7 @@ class Action(StrEnum):
     IGNORED = "ignored"
     ASKED_HUMAN = "asked human"
     DUPLICATE_MESSAGE = "duplicate message"
+    AWAITING_CLASSIFIER = "awaiting classifier"
 
 
 # --------------------------------------------------------------------------- #
