@@ -83,12 +83,18 @@ class Message(_Incoming):
         return (self.caption or self.text or "").strip()
 
     @property
-    def migrated_to(self) -> int | None:
-        """The chat id that replaces this one, when a migration is being reported."""
+    def migration(self) -> tuple[int, int] | None:
+        """The (old, new) chat ids when a migration is being reported.
+
+        Telegram says it twice and from both sides: migrate_to_chat_id on a
+        message in the chat being left, migrate_from_chat_id on one in the chat
+        taking over. Either way the pair is what callers need, since reporting
+        this chat's own id as the replacement is how the dead id gets passed on.
+        """
         if self.migrate_to_chat_id is not None:
-            return self.migrate_to_chat_id
+            return self.chat.id, self.migrate_to_chat_id
         if self.migrate_from_chat_id is not None:
-            return self.chat.id
+            return self.migrate_from_chat_id, self.chat.id
         return None
 
 

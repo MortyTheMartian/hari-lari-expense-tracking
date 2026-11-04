@@ -111,10 +111,15 @@ def _announce_chat(settings: Settings, message: Message, announced: set[int]) ->
     Both ids can only be learned by receiving a message, so the moment one
     arrives is the moment to say what to do with it.
     """
-    chat_id = message.chat.id
+    # A migration announces two chats at once, and this chat is the one being
+    # abandoned half the time. Only the replacement is worth pasting anywhere.
+    migration = message.migration
+    chat_id = migration[1] if migration else message.chat.id
     if chat_id in announced:
         return
     announced.add(chat_id)
+    if migration:
+        announced.add(migration[0])
     if message.chat.type == "private":
         if settings.telegram_owner_chat_id is None:
             print(f"      -> put TELEGRAM_OWNER_CHAT_ID={chat_id} in .env")

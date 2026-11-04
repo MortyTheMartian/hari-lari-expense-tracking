@@ -67,6 +67,21 @@ class Settings(BaseSettings):
             return None
         return value
 
+    @field_validator("telegram_group_chat_id")
+    @classmethod
+    def _group_ids_are_negative(cls, value: int | None) -> int | None:
+        """Catch a dropped minus sign, which otherwise just ignores every expense.
+
+        Group and supergroup ids are always negative. A positive one matches no
+        chat, so the bot would keep polling happily and file nothing.
+        """
+        if value is not None and value > 0:
+            raise ValueError(
+                f"TELEGRAM_GROUP_CHAT_ID={value} is positive, but group ids are "
+                f"negative. It is probably meant to be -{value}."
+            )
+        return value
+
     @property
     def photo_dir(self) -> Path:
         return self.data_dir / "photos"
