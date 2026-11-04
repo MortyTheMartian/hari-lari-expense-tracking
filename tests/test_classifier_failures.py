@@ -56,7 +56,7 @@ def classifier(failures: int) -> tuple[OpenAIClassifier, FakeClient]:
     client = FakeClient(failures)
     return (
         OpenAIClassifier(
-            api_key="unused", model="gpt-6-luna", max_output_tokens=4000, client=client
+            api_key="unused", model="gpt-6-luna", max_output_tokens=10_000, client=client
         ),
         client,
     )
@@ -68,7 +68,7 @@ async def test_a_truncated_answer_is_retried_with_more_room():
     result = await subject(image=b"jpeg", caption="")
 
     assert result.classification.kind is MessageKind.EXPENSE
-    assert client.responses.budgets == [4000, 8000], "the retry buys room, not a new question"
+    assert client.responses.budgets == [10_000, 16_000], "more room, not a new question"
 
 
 async def test_a_photo_that_fails_twice_becomes_a_question_not_a_crash():
@@ -96,4 +96,4 @@ async def test_a_good_answer_is_not_retried():
 
     await subject(image=b"jpeg", caption="")
 
-    assert client.responses.budgets == [4000]
+    assert client.responses.budgets == [10_000]

@@ -35,8 +35,10 @@ class Settings(BaseSettings):
         "the answer, so this is the main lever on cost per expense.",
     )
     # Reasoning tokens are spent from this same budget, so a hard photo can
-    # exhaust it and truncate the answer. Generous because unused room is free.
-    openai_max_output_tokens: int = 4000
+    # exhaust it and truncate the answer. Generous because unused room is free:
+    # only the tokens actually produced are billed, and the worst real photo so
+    # far used 1672. At this model's output rate the whole budget is half a cent.
+    openai_max_output_tokens: int = 10_000
 
     confidence_threshold: float = Field(
         default=0.75,

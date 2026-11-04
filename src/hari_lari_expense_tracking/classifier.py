@@ -27,6 +27,10 @@ log = logging.getLogger(__name__)
 
 NO_PHOTO_NOTE = "Text-only message, nothing to read."
 
+# The most a second attempt may be given, so that a photo failing twice still
+# costs well under the one cent an expense is allowed to.
+RETRY_CEILING = 16_000
+
 
 @dataclass(frozen=True)
 class ClassificationResult:
@@ -44,7 +48,7 @@ class OpenAIClassifier:
         api_key: str,
         model: str,
         reasoning_effort: str = "medium",
-        max_output_tokens: int = 4000,
+        max_output_tokens: int = 10_000,
         client: AsyncOpenAI | None = None,
     ) -> None:
         self._client = client or AsyncOpenAI(api_key=api_key)
@@ -68,10 +72,19 @@ class OpenAIClassifier:
             log.warning("unusable answer, retrying with a larger budget: %s", first)
 
         try:
-            return await self._attempt(image, caption, self._max_output_tokens * 2)
+            return await self._attempt(image, caption, self._retry_budget())
         except (ValidationError, RefusedError) as second:
             log.error("%s could not read this photo: %s", self._model, second)
             return self._inconclusive(second)
+
+    def _retry_budget(self) -> int:
+        """Twice the room, but bounded so two attempts cannot get expensive.
+
+        Only tokens actually produced are billed, so a budget nobody reaches
+        costs nothing. The ceiling exists for the case where something is
+        genuinely wrong and the model talks until it is stopped, twice.
+        """
+        return min(self._max_output_tokens * 2, RETRY_CEILING)
 
     async def _attempt(
         self, image: bytes | None, caption: str, max_output_tokens: int
