@@ -253,7 +253,7 @@ class SheetsWorkbook:
         """Stripped, because two of them were typed with a trailing space."""
         return [header.strip() for header in self._tab(EXPENSES_TAB).row_values(1)]
 
-    def _read_expenses(self) -> list[ExpenseRecord]:
+    def _read_expenses(self, include_history: bool = False) -> list[ExpenseRecord]:
         headers = self._expense_headers()
         rows = self._tab(EXPENSES_TAB).get_all_values()[1:]
         expenses = []
@@ -263,18 +263,32 @@ class SheetsWorkbook:
             # 437 hand-entered ones out of the matching: they are closed
             # history, and treating them as awaiting a receipt would let a new
             # transfer attach itself to one of them.
-            if not str(row.get("Expense ID") or "").strip():
+            #
+            # The audit does want them. It attaches nothing and only reports, so
+            # a double count made by hand is as worth finding as one of ours,
+            # and a row with no id is named by where it sits in the sheet.
+            identifier = str(row.get("Expense ID") or "").strip()
+            if not identifier and not include_history:
                 continue
             try:
-                expenses.append(self._to_record(row, index))
-            except Exception:
-                log.exception("skipping unreadable row %s of %s", index, EXPENSES_TAB)
+                expenses.append(self._to_record(row, index, identifier or f"row {index}"))
+            except Exception as exc:
+                # A hand-kept row with a blank category is history, not a fault
+                # to be traced. Said once, briefly, so that a run reporting on
+                # 434 rows also says it could not read three.
+                log.warning("skipping row %s of %s: %s", index, EXPENSES_TAB, exc)
         return expenses
 
-    def _to_record(self, row: dict[str, Any], row_number: int) -> ExpenseRecord:
+    def read_all_expenses(self) -> list[ExpenseRecord]:
+        """Every row, the hand-kept history included. For checking, not matching."""
+        return self._read_expenses(include_history=True)
+
+    def _to_record(
+        self, row: dict[str, Any], row_number: int, identifier: str | None = None
+    ) -> ExpenseRecord:
         detail = _blank_to_none(row.get("Expense Category3"))
         return ExpenseRecord(
-            expense_id=str(row["Expense ID"]).strip(),
+            expense_id=identifier or str(row["Expense ID"]).strip(),
             expense_date=_as_date(row.get("Expense Date")),
             category_1=Category1(str(row["Expense Category1"]).strip()),
             category_2=Category2(str(row["Expense Category2"]).strip()),

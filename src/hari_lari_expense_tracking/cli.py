@@ -13,6 +13,7 @@ import logging
 import sys
 from pathlib import Path
 
+from .audit import audit, summarise
 from .classifier import build_classifier
 from .config import Settings, get_settings
 from .pipeline import ExpensePipeline
@@ -301,6 +302,30 @@ def _config(settings: Settings) -> int:
     return 0
 
 
+async def _audit(settings: Settings, local: bool) -> int:
+    """Read the finished books and say what looks wrong.
+
+    Matching decides one photo at a time, with only what it knows then. This
+    looks at the rows together, where an expense entered twice is plain, and it
+    does not need to be right: it raises suspicions for a person to settle.
+    """
+    if local or not settings.has_sheet:
+        _, expenses = build_stores(settings, local=True)
+        rows = await expenses.load_expenses()
+        where = str(settings.expenses_path)
+    else:
+        # Straight off the workbook rather than through the store, because the
+        # store hides the hand-kept history from matching on purpose and this
+        # wants to see it.
+        workbook = SheetsWorkbook.open(settings)
+        rows = await asyncio.to_thread(workbook.read_all_expenses)
+        where = f"tab {EXPENSES_TAB}"
+
+    print(f"Read {len(rows)} rows from {where}.\n")
+    print(summarise(audit(rows), rows))
+    return 0
+
+
 def _clean(settings: Settings, apply: bool) -> int:
     """Tidy the categories and recipients the history was kept with.
 
@@ -417,6 +442,11 @@ def main(argv: list[str] | None = None) -> int:
     commands.add_parser("config", help="what is configured and what is missing")
     commands.add_parser("init-sheet", help="create the Expenses and MessageLog tabs")
 
+    audit_books = commands.add_parser("audit", help="check the books for expenses entered twice")
+    audit_books.add_argument(
+        "--local", action="store_true", help="read data/expenses.jsonl instead of the spreadsheet"
+    )
+
     clean = commands.add_parser("clean", help="tidy the hand-kept categories and recipients")
     clean.add_argument(
         "--apply",
@@ -447,6 +477,7 @@ def main(argv: list[str] | None = None) -> int:
         "classify": lambda: _classify(settings, args.paths, args.caption, args.model),
         "set-webhook": lambda: _set_webhook(settings, args.url),
         "delete-webhook": lambda: _delete_webhook(settings),
+        "audit": lambda: _audit(settings, args.local),
     }
     try:
         return asyncio.run(handlers[args.command]())

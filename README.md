@@ -238,6 +238,31 @@ gesture is only read as one if it contains a figure, because "ok", "ya" and "no"
 the commonest words in any group chat and the bot must not take over a conversation it was
 never part of.
 
+## Checking the books
+
+`expense-bot audit` reads the finished rows and says what looks wrong. Matching decides
+one photo at a time with only what it knows then; this looks at the rows together, where
+an expense entered twice is plain to see. It does not have to be right about anything:
+it raises suspicions for a person to settle, so a false alarm costs a glance.
+
+It exists because the matching that let two double counts through was fixed by a rule
+about dates and amounts, and the next way round will be something else. A standing check
+on the books does not depend on having guessed how it will go wrong.
+
+What it looks for, and what it deliberately does not: a row holding a bill and no
+transfer beside a row holding a transfer and no bill, for the same money within a month
+— which is to say one expense that was never paid for next to one that was never bought.
+The same amount to the same party on the same day. A row of ours with no photo behind it.
+A bill of ours still unpaid after a month.
+
+Calibration matters more than coverage. Flagging a repeated amount on its own raised 27
+findings against the 434 rows kept by hand and not one real duplicate, because a cafe
+reorders the same thing at the same price constantly: 640 k of coffee beans most weeks,
+474 k of milk every fortnight. A check that cries wolf every week is a check nobody
+reads, so that one was narrowed until the history went quiet. The hand-kept rows are also
+exempt from anything only the bot promises, since they carry no Expense ID and no photos
+by design: they are history, not mistakes.
+
 ## The sheet
 
 Rows go into `ExpensesByLineItem`, the tab that was being kept by hand, so there is one
