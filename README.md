@@ -266,6 +266,28 @@ judges was not addressed to the bot at all: the group is a working chat, "who pa
 one?" is people talking to each other, and the bot stays out of it rather than replying to
 everything while a question is open.
 
+## One payment, two kinds of expense
+
+The cafe is also a building site, so a single transfer sometimes pays a kitchen worker and
+a builder at once. Filed whole it has to go under one heading, which puts a builder's
+wages under Operations and leaves the construction budget understated by millions, with
+nothing in the books to say so.
+
+A payment like that is asked about rather than attributed wrongly. Reply with the parts
+however you'd say them out loud — "4jt for the kitchen worker, the rest for the builder",
+"2 juta tukang, sisanya dapur" — and one row is filed per part, each categorised against
+the photo on its own, which is how the builder's share reaches Construction Labour and the
+cook's reaches Staff Salary. One part may be left as the rest, since working out a
+remainder is easier for a computer than for someone on a phone. Replying "ok" files it
+whole: dividing is offered, not imposed.
+
+The shares must still add up to the receipt. A split is the only correction that can
+change what the books say was spent, so the arithmetic is checked before anything is
+written, and parts that fall short are refused with the gap named rather than filed: half
+a payment in the books is worse than none of it, because nothing points at the missing
+half. This is not about a bill with many items on it — a grocery receipt with thirty lines
+is one expense under one category.
+
 An answer is never dropped in silence. If nothing is waiting — because the question was
 already settled, or because the photo it was about never reached the books — the bot says
 so and asks for the photo again. Silence there cannot be told apart from agreement, which

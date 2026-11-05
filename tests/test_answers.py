@@ -23,7 +23,6 @@ from hari_lari_expense_tracking.schema import (
     DocumentType,
     MessageKind,
 )
-from hari_lari_expense_tracking.store import JsonlExpenseStore, JsonlMessageLog
 from hari_lari_expense_tracking.telegram import Update
 
 from .conftest import (
@@ -34,14 +33,6 @@ from .conftest import (
     make_expense,
     make_result,
 )
-
-
-@pytest.fixture
-def stores(settings):
-    return (
-        JsonlMessageLog(settings.data_dir / "log.jsonl"),
-        JsonlExpenseStore(settings.data_dir / "expenses.jsonl"),
-    )
 
 
 def build(telegram, settings, stores, classifier, interpreter=None) -> ExpensePipeline:

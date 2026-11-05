@@ -1,7 +1,10 @@
 """Turning a classified document into a row, or into evidence for one."""
 
 import secrets
+from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import date
+from typing import TYPE_CHECKING
 
 from .recipients import UNKNOWN, RecipientBook
 from .schema import (
@@ -12,6 +15,67 @@ from .schema import (
     new_expense_id,
     round_up_to_k_idr,
 )
+
+if TYPE_CHECKING:
+    from .interpret import Part
+
+
+@dataclass(frozen=True)
+class Share:
+    """One part of a payment that covered more than one kind of expense."""
+
+    amount_idr: int
+    what: str
+
+
+def divide(total_idr: int, parts: Sequence["Part"]) -> tuple[list[Share], str]:
+    """The shares of one payment, or why they cannot be trusted.
+
+    Splitting is the one correction that can change what the books say was
+    spent, so the arithmetic is checked here and nowhere else. Shares that do
+    not add up to the receipt are refused rather than filed: a split that
+    loses 500 k leaves no trace of the money, and one that gains 500 k invents
+    it. Both are worse than asking again.
+
+    One share may be left for the remainder, which is how people actually
+    speak -- "1,5jt was the security guard, the rest is wages" -- and the
+    amount is worked out rather than typed.
+    """
+    if len(parts) < 2:
+        return [], "I need at least two parts to divide it into."
+
+    unstated = [part for part in parts if part.amount_idr is None]
+    if len(unstated) > 1:
+        return [], "Only one part can be the remainder; the others need an amount."
+    for part in parts:
+        if part.amount_idr is not None and part.amount_idr <= 0:
+            return [], f"{part.what} came to nothing, which cannot be right."
+
+    stated = sum(part.amount_idr or 0 for part in parts)
+    if unstated:
+        remainder = total_idr - stated
+        if remainder <= 0:
+            return [], (
+                f"The parts already come to {_rupiah(stated)} of {_rupiah(total_idr)}, "
+                "so there is nothing left over."
+            )
+        return [
+            Share(part.amount_idr if part.amount_idr is not None else remainder, part.what)
+            for part in parts
+        ], ""
+
+    if stated != total_idr:
+        short = total_idr - stated
+        missing = "short by" if short > 0 else "over by"
+        return [], (
+            f"Those parts come to {_rupiah(stated)}, {missing} {_rupiah(abs(short))} "
+            f"against the {_rupiah(total_idr)} on the receipt."
+        )
+    return [Share(part.amount_idr or 0, part.what) for part in parts], ""
+
+
+def _rupiah(amount: int) -> str:
+    return f"{amount:,} IDR".replace(",", ".")
 
 
 def build_expense(

@@ -17,7 +17,7 @@ from pydantic import ValidationError
 
 from .classifier import ClassificationResult
 from .config import Settings
-from .expenses import build_expense, merge_evidence, settle_with_transfer
+from .expenses import Share, build_expense, divide, merge_evidence, settle_with_transfer
 from .interpret import (
     Intent,
     Interpretation,
@@ -27,7 +27,7 @@ from .interpret import (
 )
 from .matching import Match, MatchKind, find_match
 from .pricing import Usage
-from .prompt import correction_caption
+from .prompt import correction_caption, share_caption
 from .recipients import RecipientBook
 from .replies import Answer, Reply, parse_reply, what_went_wrong
 from .schema import (
@@ -61,6 +61,16 @@ def _what_to_reply(verdict: Classification, match: Match | None = None) -> str:
     the bill and the transfer that was waiting on it, so it is worth asking for
     plainly rather than leaving a person to work out what is wanted.
     """
+    if verdict.covers_several and verdict.expense is not None:
+        # The example carries the shape of an answer rather than demanding it:
+        # "the rest" is how people divide a payment out loud, and typing every
+        # figure when one can be worked out is the sort of thing that gets a
+        # correction left undone.
+        return (
+            "How should I divide it? Reply with the parts, for example "
+            f"'{_a_plausible_share(verdict.expense.amount)} for the first, the rest for "
+            "the other', or 'ok' to file it whole as read."
+        )
     if match is not None and match.missing_k is not None:
         return (
             f"Reply with the total of the missing bill in IDR (about "
@@ -77,6 +87,13 @@ def _what_to_reply(verdict: Classification, match: Match | None = None) -> str:
     if expense is None or expense.amount <= 0:
         return "Reply with the total in IDR, or 'no' if this is not an expense."
     return "Reply 'ok' to file it as read, or with the correct total in IDR."
+
+
+def _a_plausible_share(total: float) -> str:
+    """A round figure under the total, so the example reads like a real answer."""
+    half = int(total) // 2
+    millions = max(1, half // 1_000_000)
+    return f"{millions}jt" if millions * 1_000_000 < total else f"{half:,}".replace(",", ".")
 
 
 def _stored_verdict(asked: MessageRecord) -> Classification | None:
@@ -221,6 +238,13 @@ def _confirmation(outcome: "Outcome", settled: list[str]) -> str:
     if settled:
         lines += ["", "That also closed:"]
         lines += [f"  {detail}" for detail in settled]
+    return "\n".join(lines)
+
+
+def _split_confirmation(filed: list["Outcome"]) -> str:
+    """What the division came to, so it can be checked at a glance."""
+    lines = [f"Divided into {len(filed)} expenses:"]
+    lines += [f"  {outcome.detail}" for outcome in filed]
     return "\n".join(lines)
 
 
@@ -382,6 +406,19 @@ class ExpensePipeline:
                 "read as an expense; no expense store is configured",
                 photo_path,
                 result=result,
+            )
+
+        # One payment covering two kinds of expense cannot be filed honestly
+        # under either, so it is asked about rather than attributed wrongly: a
+        # builder's wages under Operations leave the construction budget
+        # understated, and nobody goes looking for a row nobody doubted.
+        if verdict.covers_several and verdict.expense is not None:
+            return await self._ask_human(
+                message,
+                result,
+                photo_path,
+                "this one payment covers more than one kind of expense: "
+                f"{verdict.expense.description}",
             )
 
         return await self._file_expense(message, result, photo_path)
@@ -631,6 +668,10 @@ class ExpensePipeline:
             )
 
         receipt = _message_from(asked)
+
+        if intent is Intent.SPLITS_THE_EXPENSE:
+            return await self._split(message, asked, verdict)
+
         corrected = None
         if intent is Intent.CORRECTS_THE_READING and parse_reply(message.body).needs_reading:
             # Only here does the photo go back to the model: when the answer
@@ -709,6 +750,10 @@ class ExpensePipeline:
             return (None, Intent.UNCLEAR, None) if hinted is not None else (None, None, None)
 
         understanding = await self._read_the_answer(message, questions, hinted)
+        if understanding.intent is Intent.SPLITS_THE_EXPENSE and not understanding.splits_cleanly:
+            # Shares that cannot even be laid out are a misreading rather than
+            # a division, and asking costs less than filing part of a payment.
+            return None, Intent.UNCLEAR, None
         if not understanding.is_sure:
             # Asked again when it was plainly meant for the bot, because the
             # person can then say more. Left alone when it was not: the group
@@ -839,6 +884,106 @@ class ExpensePipeline:
             Action.IGNORED,
             f"could not use the answer {message.body!r}: {note}",
             usage=self._last_interpretation.usage if self._last_interpretation else None,
+        )
+
+    async def _split(
+        self, message: Message, asked: MessageRecord, verdict: Classification
+    ) -> Outcome:
+        """Divide one payment into the expenses it actually covered.
+
+        The only correction that can change what the books say was spent, so
+        the arithmetic is checked before anything is written and a split that
+        does not add up is refused. Each share goes back to the photo to be
+        categorised on its own, because that is the whole point: a builder's
+        wages belong under Construction Labour and a cook's under Staff
+        Salary, and filing both under one heading is what was wrong with the
+        payment in the first place.
+        """
+        expense = verdict.expense
+        assert expense is not None
+        total = expense.amount_idr
+        parts = self._last_interpretation.understanding.parts if self._last_interpretation else []
+        shares, complaint = divide(total, parts) if total is not None else ([], "")
+        if complaint or not shares:
+            await self._say_in_group(
+                message, complaint or "I could not work out how to divide that one."
+            )
+            return await self._remember(
+                message,
+                Action.IGNORED,
+                f"could not divide {asked.message_id}: {complaint or 'no parts given'}",
+            )
+
+        receipt = _message_from(asked)
+        comment = f"split by {message.sender_label}: {message.body}"
+        filed: list[Outcome] = []
+        for share in shares:
+            reading = await self._read_share(asked, share, message.body)
+            if reading is None:
+                await self._say_in_group(
+                    message,
+                    "I could not read the photo again to divide it, so nothing was filed. "
+                    "Please send the photo again.",
+                )
+                return await self._remember(
+                    message, Action.IGNORED, f"could not re-read {asked.message_id} to divide it"
+                )
+            # Filed without asking matching, because a person has just said
+            # what these are: offering a share to matching would have the
+            # second one recognised as a near-duplicate of the first.
+            filed.append(
+                await self._create_regardless(receipt, reading, asked.photo_path, comment=comment)
+            )
+
+        await self._say_in_group(message, _split_confirmation(filed))
+        await self._tell_owner(
+            _answer_notice(message, asked, "; ".join(outcome.detail for outcome in filed))
+        )
+        return filed[0]
+
+    async def _read_share(
+        self, asked: MessageRecord, share: Share, said: str
+    ) -> ClassificationResult | None:
+        """One share of a divided payment, read off the photo on its own.
+
+        The amount is imposed rather than taken from the reading. It was
+        decided by a person and checked against the receipt, and a model
+        echoing a figure back is one more place for it to change.
+        """
+        if self._classify is None or not asked.photo_path:
+            return None
+        try:
+            image = Path(asked.photo_path).read_bytes()
+        except OSError:
+            log.warning("cannot re-read %s to divide it", asked.photo_path)
+            return None
+
+        caption = share_caption(
+            what=share.what, amount_idr=share.amount_idr, said=said, caption=asked.body
+        )
+        try:
+            result = await self._classify(image, caption)
+        except Exception:
+            log.exception("reading a share of %s failed", asked.photo_path)
+            return None
+
+        verdict = result.classification
+        if verdict.expense is None:
+            return None
+        return ClassificationResult(
+            verdict.model_copy(
+                update={
+                    "covers_several": False,
+                    "confidence": max(verdict.confidence, 0.9),
+                    "expense": verdict.expense.model_copy(
+                        update={
+                            "amount": float(share.amount_idr),
+                            "currency": Currency.IDR,
+                        }
+                    ),
+                }
+            ),
+            result.usage,
         )
 
     async def _read_again(self, asked: MessageRecord, said: str) -> ClassificationResult | None:

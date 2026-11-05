@@ -67,6 +67,33 @@ def correction_caption(said: str, asked: str = "", caption: str = "") -> str:
     return "\n".join(parts)
 
 
+def share_caption(what: str, amount_idr: int, said: str, caption: str = "") -> str:
+    """What to send when reading one share of a payment that covered several.
+
+    The photo goes back once per share so each is categorised against what the
+    document actually shows, which is the whole point of splitting: a builder's
+    wages belong under Construction Labour and a cook's under Staff Salary, and
+    only the document can say which of the two this share is.
+
+    The amount is given rather than asked for. It was decided by the person and
+    checked against the receipt, and nothing on the photograph can improve on
+    it.
+    """
+    parts = []
+    if caption:
+        parts.append(f"The sender's caption was: {caption}")
+    parts.append(
+        "This one payment covered more than one kind of expense, and the cafe has said how "
+        f"to divide it: {said}"
+    )
+    parts.append(
+        f"Read only this share of it: {amount_idr} IDR, for {what}. Categorise and describe "
+        "that share alone, by what the document shows of it. Use the amount given here as "
+        "`amount`, not the total printed on the document."
+    )
+    return "\n".join(parts)
+
+
 def build_instructions(today: date | None = None) -> str:
     """The system instructions. Stable text, so OpenAI's prompt cache applies."""
     today = today or date.today()
@@ -201,11 +228,26 @@ juices are Bar/Drinks. Where a bill covers both, pick whichever accounts for mor
 total. Never choose a value that is not listed under the `category_2` you picked, and
 never guess the detail from the shop's name alone.
 
+### One payment covering two kinds of expense
+
+`covers_several` is for the payment that cannot be categorised honestly at all, because
+it is really two expenses that happened to be paid at once: a single transfer covering a
+kitchen worker's and a builder's wages, or a shop receipt with kitchen supplies and
+cement on it. Set it true and still fill in everything else, categorising the larger part
+and saying in `description` what the parts are. The cafe will be asked how to divide it.
+
+This is not about a document with many items on it. A grocery bill with thirty lines is
+one expense under one category. What matters is whether the money belongs under two
+different headings, since filing it whole would put a builder's wages under Operations
+and leave the construction budget understated.
+
 ## Description
 
 `description` says what was bought, in a few words of English, for someone scanning a
 spreadsheet: "cement and sand", "barista wages for October", "two bar stools". It must
-not repeat a category name, an amount or a date.
+not repeat a category name, an amount or a date. When `covers_several` is true, name the
+parts, so the question asked about it can be understood: "wages for a kitchen worker and
+a builder".
 
 ## Confidence and note
 

@@ -21,6 +21,7 @@ from hari_lari_expense_tracking.schema import (
     MessageKind,
     PaymentMethod,
 )
+from hari_lari_expense_tracking.store import JsonlExpenseStore, JsonlMessageLog
 from hari_lari_expense_tracking.telegram import Message
 
 GROUP_CHAT_ID = -1002223334445
@@ -50,6 +51,7 @@ def make_result(
     note: str = "A bank transfer receipt with a legible total.",
     cost_tokens: tuple[int, int] = (1700, 450),
     document_type: DocumentType | None = None,
+    covers_several: bool = False,
 ) -> ClassificationResult:
     if kind is MessageKind.EXPENSE and expense is None:
         expense = make_expense()
@@ -64,6 +66,7 @@ def make_result(
             confidence=confidence,
             note=note,
             expense=expense,
+            covers_several=covers_several,
         ),
         usage=Usage(
             model="gpt-6-luna",
@@ -144,6 +147,15 @@ def make_usage(model: str = "gpt-6-luna") -> Usage:
         cached_input_tokens=400,
         output_tokens=90,
         reasoning_tokens=40,
+    )
+
+
+@pytest.fixture
+def stores(settings):
+    """A message log and an expense store on disk, under the test's own dir."""
+    return (
+        JsonlMessageLog(settings.data_dir / "log.jsonl"),
+        JsonlExpenseStore(settings.data_dir / "expenses.jsonl"),
     )
 
 

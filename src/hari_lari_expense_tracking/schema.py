@@ -294,6 +294,16 @@ class Classification(BaseModel):
     expense: ExtractedExpense | None = Field(
         description="The extracted fields when kind is 'expense', otherwise null."
     )
+    covers_several: bool = Field(
+        default=False,
+        description=(
+            "True when this one payment plainly covers more than one kind of expense, so "
+            "filing it under a single category would attribute the cost wrongly: wages for "
+            "a kitchen worker and a builder paid together, or a shop receipt with both "
+            "kitchen supplies and building materials on it. False for anything that belongs "
+            "under one category, however many items it lists."
+        ),
+    )
 
     @field_validator("confidence")
     @classmethod

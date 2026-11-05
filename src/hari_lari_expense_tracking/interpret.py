@@ -23,7 +23,7 @@ from enum import StrEnum
 from typing import TYPE_CHECKING
 
 from openai import AsyncOpenAI
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from .pricing import Usage
 
@@ -45,7 +45,27 @@ class Intent(StrEnum):
     ITS_OWN_EXPENSE = "its_own_expense"
     NOT_AN_EXPENSE = "not_an_expense"
     CORRECTS_THE_READING = "corrects_the_reading"
+    SPLITS_THE_EXPENSE = "splits_the_expense"
     UNCLEAR = "unclear"
+
+
+class Part(BaseModel):
+    """One share of a payment that covered more than one kind of expense."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    amount_idr: int | None = Field(
+        description=(
+            "This share in whole rupiah, or null for the one share described as the rest, "
+            "the remainder or what is left. At most one share may be null."
+        )
+    )
+    what: str = Field(
+        description=(
+            "What this share was for, in the person's own words: 'the kitchen worker', "
+            "'cement', 'the security guard'. Never a category name."
+        )
+    )
 
 
 class Understanding(BaseModel):
@@ -64,12 +84,30 @@ class Understanding(BaseModel):
     amount_idr: int | None = Field(
         description="A total in whole rupiah if one was given, else null. Never a guess."
     )
+    parts: list[Part] = Field(
+        default_factory=list,
+        description=(
+            "How to divide one payment that covered more than one kind of expense. Empty "
+            "unless the intent is 'splits_the_expense'."
+        ),
+    )
     confidence: float
     note: str = Field(description="One short sentence: what was understood, or what is missing.")
 
     @property
     def is_sure(self) -> bool:
         return self.confidence >= SURE_ENOUGH and self.intent is not Intent.UNCLEAR
+
+    @property
+    def splits_cleanly(self) -> bool:
+        """Whether the shares are at least arguable before the money is checked.
+
+        Two shares at the least, or there is nothing to divide, and no more than
+        one left as the remainder, or the remainder cannot be worked out.
+        """
+        return (
+            len(self.parts) >= 2 and sum(1 for part in self.parts if part.amount_idr is None) <= 1
+        )
 
 
 @dataclass(frozen=True)
@@ -133,9 +171,19 @@ Set `intent` to one of:
 - "corrects_the_reading": they are telling you what the document actually says, which may
   be the total, the shop, what was bought, or several at once. "260k", "it was 2.5jt",
   "the Restoware bill is 260k for a kitchen knife", "that's Toko 39 not Toko 29".
+- "splits_the_expense": one payment covered more than one kind of expense and they are
+  saying how to divide it. "4jt for the kitchen worker, 3jt for the builder", "2 juta
+  tukang, sisanya dapur", "1,5jt was the security guard, the rest is wages". Fill `parts`
+  with one entry per share. A share they describe as the rest, the remainder, sisanya or
+  what is left gets a null `amount_idr`, and the amount is worked out from the total; at
+  most one share may be left that way. Two shares at the least, or there is nothing to
+  divide.
 - "unclear": it could be more than one of the above, it answers a question that was not
   asked, or it is not an answer at all. Someone talking to another person in the group is
   not answering you.
+
+`parts` is empty for every intent but "splits_the_expense". Put the shares there rather
+than in `amount_idr`, which is for a single corrected total.
 
 Put a total in `amount_idr` only when one was actually given, in whole rupiah: "260k" is
 260000, "2,5jt" is 2500000, "Rp 533.775" is 533775. A figure that is plainly a year, a
@@ -205,6 +253,7 @@ class OpenAIAnswerInterpreter:
                 answers_message_id=None,
                 intent=Intent.UNCLEAR,
                 amount_idr=None,
+                parts=[],
                 confidence=0.0,
                 note=why,
             ),
