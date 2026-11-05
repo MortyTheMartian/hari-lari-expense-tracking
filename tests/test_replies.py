@@ -91,6 +91,63 @@ def test_an_unreadable_answer_is_not_acted_on():
     assert not reply.is_usable
 
 
+def test_the_sentence_that_was_thrown_away():
+    """Verbatim, from the group on 5 November 2026.
+
+    People answer in sentences, not form fields. This was a complete, correct
+    answer and the bot discarded it.
+    """
+    reply = parse_reply(
+        "The Lunas/Restoware expense is 260k IDR for a kitchen knife. "
+        "The total of the five bills are reimbursed by the single transfer."
+    )
+
+    assert reply.answer is Answer.AMOUNT
+    assert reply.amount_idr == 260_000
+
+
+@pytest.mark.parametrize(
+    ("typed", "expected"),
+    [
+        ("it was 260.000 rupiah", 260_000),
+        ("the invoice says Rp 2.875.000", 2_875_000),
+        ("260k for the knife", 260_000),
+        ("I think 1,5jt", 1_500_000),
+    ],
+)
+def test_an_amount_is_found_inside_a_sentence(typed, expected):
+    assert parse_reply(typed).amount_idr == expected
+
+
+@pytest.mark.parametrize(
+    ("typed", "ignored"),
+    [
+        ("the 2026 invoice is 260k", "a year"),
+        ("I paid 2 bills of 130k", "a count"),
+        ("at 12:24 we paid 260k", "a time"),
+    ],
+)
+def test_a_figure_that_is_not_money_is_passed_over(typed, ignored):
+    """A bare number under ten thousand needs a unit before it counts."""
+    reply = parse_reply(typed)
+
+    assert reply.answer is Answer.AMOUNT, ignored
+    assert reply.amount_idr in (260_000, 130_000)
+
+
+def test_two_figures_in_one_sentence_are_a_question_not_a_guess():
+    reply = parse_reply("somewhere around 260k or 270k")
+
+    assert reply.answer is Answer.UNCLEAR
+    assert reply.candidates == (260_000, 270_000)
+    assert "260,000 IDR or 270,000 IDR" in what_went_wrong(reply)
+
+
+def test_conversation_with_no_figure_is_still_not_an_answer():
+    for chatter in ("thanks!", "who paid this?", "ok so what now"):
+        assert not parse_reply(chatter).is_usable
+
+
 def test_a_refused_amount_is_explained_as_an_amount_problem():
     """The reply had digits in it, so the person was clearly trying to answer."""
     complaint = what_went_wrong(parse_reply("260"))

@@ -72,6 +72,16 @@ class MessageRecord(BaseModel):
         return note or self.detail
 
     @property
+    def is_about_a_bill(self) -> bool:
+        """Whether the photo behind this was a seller's document.
+
+        Used to send a figure to the right question: an amount that could not
+        be read is always a bill, never a bank screenshot.
+        """
+        document_type = (self.classification or {}).get("document_type", "")
+        return document_type in ("bill", "bill_and_receipt")
+
+    @property
     def is_open_question(self) -> bool:
         """A photo that was handed to a person and never became a row.
 

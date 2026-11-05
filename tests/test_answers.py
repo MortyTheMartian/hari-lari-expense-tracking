@@ -140,16 +140,14 @@ async def test_ok_accepts_the_reading_without_asking_matching_again(telegram, se
     assert len(rows(settings)) == 1
 
 
-async def test_one_total_closes_the_whole_batch(telegram, settings, stores):
-    """The night of 4 November 2026, as it should have gone.
+async def the_batch_of_five(telegram, settings, stores):
+    """The night of 4 November 2026, up to the point a person is needed.
 
     Four legible bills, one creased invoice nobody could read, and a transfer
     of 979,712 reimbursing all five. The transfer is held back as a question
-    because the bills it can see only come to 722 k. Typing the missing total
-    files that bill and then lets the transfer settle all five, so the month
-    carries 982 k of bills rather than those plus the transfer again.
+    because the bills it can see only come to 722 k. Returns the pipeline and
+    the id of each of the two questions, since either is a place to answer.
     """
-    messages, expenses = stores
     legible = [(136_000, "DAPUR PRIMA"), (99_000, "TOKO 39"), (107_000, "BINTANG")]
     pipeline = build(telegram, settings, stores, FakeClassifier(make_result()))
 
@@ -195,14 +193,107 @@ async def test_one_total_closes_the_whole_batch(telegram, settings, stores):
     transfer = await send(pipeline, message_id=6, with_photo=True)
     assert transfer.action is Action.ASKED_HUMAN, "held back rather than double counted"
     assert len(rows(settings)) == 4, "no fifth row for the transfer"
+    return pipeline, bill_question, telegram.last_question_id
 
-    outcome = await send(pipeline, message_id=7, text="260000", reply_to=bill_question)
 
-    assert outcome.action is Action.CREATED_EXPENSE
+def closed_cleanly(settings) -> list[dict]:
+    """The batch as it should end: five bills totalling 982 k, all settled."""
     filed = rows(settings)
     assert len(filed) == 5, "five bills, and the transfer still not a row of its own"
     assert sum(row["amount_k_idr"] for row in filed) == 982
     assert all(row["transfer_sent"] for row in filed), "the transfer settled every one of them"
+    assert not any(row["vendor"] == "PUTRA NOMINAL" for row in filed), "nobody paid the payer"
+    return filed
+
+
+async def test_one_total_closes_the_whole_batch(telegram, settings, stores):
+    """Typing the missing total files that bill and lets the transfer settle
+    all five, so the month carries 982 k of bills rather than those plus the
+    transfer again."""
+    pipeline, bill_question, _ = await the_batch_of_five(telegram, settings, stores)
+
+    outcome = await send(pipeline, message_id=7, text="260000", reply_to=bill_question)
+
+    assert outcome.action is Action.CREATED_EXPENSE
+    closed_cleanly(settings)
+
+
+async def test_a_total_typed_under_the_transfer_still_corrects_the_bill(telegram, settings, stores):
+    """What went wrong on 5 November 2026.
+
+    The question is asked under the transfer, so that is where the answer gets
+    typed, and the bot applied it to the transfer itself: a 979,712 transfer
+    filed as a 260 k expense to the person it was reimbursing. A figure always
+    describes a bill, because a transfer's total is machine-printed on a bank
+    screenshot and is never the thing in doubt.
+    """
+    pipeline, _, transfer_question = await the_batch_of_five(telegram, settings, stores)
+
+    outcome = await send(pipeline, message_id=7, text="260000", reply_to=transfer_question)
+
+    assert outcome.action is Action.CREATED_EXPENSE
+    closed_cleanly(settings)
+
+
+async def test_a_sentence_answers_the_question(telegram, settings, stores):
+    """The reply that was discarded, verbatim, from the group."""
+    pipeline, _, transfer_question = await the_batch_of_five(telegram, settings, stores)
+
+    await send(
+        pipeline,
+        message_id=7,
+        text=(
+            "The Lunas/Restoware expense is 260k IDR for a kitchen knife. "
+            "The total of the five bills are reimbursed by the single transfer."
+        ),
+        reply_to=transfer_question,
+    )
+
+    closed_cleanly(settings)
+
+
+async def test_an_amount_typed_without_using_reply_still_answers(telegram, settings, stores):
+    """Replying properly is a gesture people skip; typing the figure is not.
+
+    Both of these went unanswered in the group, logged as "no photo and no
+    /expense command", because neither used Telegram's reply gesture.
+    """
+    pipeline, _, _ = await the_batch_of_five(telegram, settings, stores)
+
+    outcome = await send(pipeline, message_id=7, text="260k")
+
+    assert outcome.action is Action.CREATED_EXPENSE
+    closed_cleanly(settings)
+
+
+async def test_the_answer_itself_is_written_to_the_log(telegram, settings, stores):
+    """Entries were written against the photo, so nothing recorded what was
+    typed, and a redelivered message would apply the same answer twice."""
+    pipeline = await ask_about_an_unreadable_bill(telegram, settings, stores)
+    await send(pipeline, message_id=8, text="260k")
+
+    logged = [
+        json.loads(line) for line in (settings.data_dir / "log.jsonl").read_text().splitlines()
+    ]
+    answers = [entry for entry in logged if entry["action"] == Action.ANSWERED.value]
+
+    assert [entry["message_id"] for entry in answers] == [8]
+    assert answers[0]["body"] == "260k"
+    assert await pipeline._log.seen(answers[0]["chat_id"], 8), "so a retry is harmless"
+
+
+async def test_chatter_is_not_treated_as_an_answer_while_a_question_is_open(
+    telegram, settings, stores
+):
+    """The bot has to stay out of a conversation it was not part of."""
+    pipeline = await ask_about_an_unreadable_bill(telegram, settings, stores)
+    said_before = len(telegram.texts_to(GROUP_CHAT_ID))
+
+    outcome = await send(pipeline, message_id=8, text="who paid for this one?")
+
+    assert outcome.action is Action.IGNORED
+    assert rows(settings) == []
+    assert len(telegram.texts_to(GROUP_CHAT_ID)) == said_before, "and says nothing back"
 
 
 async def test_a_reply_to_something_that_was_never_a_question_is_ignored(

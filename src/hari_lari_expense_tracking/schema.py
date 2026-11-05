@@ -93,6 +93,7 @@ class Action(StrEnum):
     SETTLED_MANY = "settled several bills"
     IGNORED = "ignored"
     ASKED_HUMAN = "asked human"
+    ANSWERED = "answered"
     DUPLICATE_MESSAGE = "duplicate message"
     DUPLICATE_EXPENSE = "duplicate expense"
     AWAITING_CLASSIFIER = "awaiting classifier"

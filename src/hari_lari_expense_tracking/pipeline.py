@@ -26,6 +26,7 @@ from .schema import (
     Action,
     Classification,
     Currency,
+    DocumentType,
     ExpenseRecord,
     MessageKind,
 )
@@ -55,6 +56,13 @@ def _what_to_reply(verdict: Classification, match: Match | None = None) -> str:
         return (
             f"Reply with the total of the missing bill in IDR (about "
             f"{match.missing_k} k), or 'alone' to file this transfer as its own expense."
+        )
+    if verdict.document_type is DocumentType.TRANSFER_RECEIPT:
+        # A figure typed here is read as the missing bill's, never as this
+        # transfer's: a bank screenshot's total was never in doubt.
+        return (
+            "Reply with the total of the bill I could not read, "
+            "or 'alone' to file this transfer as its own expense."
         )
     expense = verdict.expense
     if expense is None or expense.amount <= 0:
@@ -95,6 +103,38 @@ def _apply(verdict: Classification, reply: Reply) -> Classification:
             "note": f"{verdict.note} Corrected in the group: {reply.said}.",
         }
     )
+
+
+def _question_answered(
+    reply: Reply, hinted: MessageRecord | None, questions: list[MessageRecord]
+) -> MessageRecord | None:
+    """Which open question an answer is about, or None when it is unclear.
+
+    An amount always describes a bill. A transfer's total is machine-printed on
+    a bank screenshot and is never the thing in doubt, and the question raised
+    about a transfer asks for the total of the bill that is missing from its
+    batch. So a figure is taken to that bill even when it was typed under the
+    transfer, which is what previously turned a 980 k transfer into a 260 k one.
+    """
+    if reply.answer is Answer.AMOUNT:
+        bills = [question for question in questions if question.is_about_a_bill]
+        if hinted is not None and hinted.is_about_a_bill:
+            return hinted
+        if len(bills) == 1:
+            return bills[0]
+        return None
+
+    if hinted is not None:
+        return hinted
+    return questions[0] if len(questions) == 1 else None
+
+
+def _which_one(questions: list[MessageRecord]) -> str:
+    """Asked back when an answer could belong to more than one question."""
+    lines = ["I am not sure which of these you mean. Reply to the one you are answering:"]
+    for question in questions[:4]:
+        lines.append(f"  {question.summary[:90]}")
+    return "\n".join(lines)
 
 
 def _message_from(record: MessageRecord) -> Message:
@@ -197,9 +237,9 @@ class ExpensePipeline:
         # would otherwise be dropped as chatter. Checked before the photo test
         # for that reason, and before the classifier because replaying a
         # stored reading costs nothing.
-        answered = await self._answer_to_a_question(message)
+        answered = await self._act_on_answer(message)
         if answered is not None:
-            return await self._act_on_answer(message, answered)
+            return answered
 
         if not self._is_candidate(message):
             return await self._remember(message, Action.IGNORED, "no photo and no /expense command")
@@ -283,6 +323,24 @@ class ExpensePipeline:
                 expense_id=match.expense.expense_id if match.expense else None,
                 message_url=url,
             )
+
+        if match.kind is MatchKind.NEW and document_type is DocumentType.TRANSFER_RECEIPT:
+            # A transfer cannot be ruled unrelated while a bill nobody could
+            # read is still waiting, because that bill is the likeliest thing
+            # it paid for. Filing it anyway counts the reimbursement twice.
+            waiting = [
+                question for question in await self._open_questions() if question.is_about_a_bill
+            ]
+            if waiting:
+                return await self._ask_human(
+                    message,
+                    result,
+                    photo_path,
+                    f"{len(waiting)} bill(s) are still waiting to be read, so this transfer "
+                    "may be reimbursing one of them rather than being an expense of its own",
+                    match=match,
+                    message_url=url,
+                )
 
         if match.kind is MatchKind.ASK:
             return await self._ask_human(
@@ -409,26 +467,53 @@ class ExpensePipeline:
     # Answers
     # ----------------------------------------------------------------- #
 
-    async def _answer_to_a_question(self, message: Message) -> MessageRecord | None:
-        """The receipt a reply is answering about, if it is answering one."""
-        replied_to = message.reply_to_message
-        if replied_to is None or not message.body:
-            return None
-        return await self._log.question_asked_as(message.chat.id, replied_to.message_id)
+    async def _act_on_answer(self, message: Message) -> Outcome | None:
+        """Read a message as an answer to a question, if that is what it is.
 
-    async def _act_on_answer(self, message: Message, asked: MessageRecord) -> Outcome:
-        """Apply what a person said to the photo the question was about.
-
-        Anyone in the group may answer, because whoever bought the thing knows
-        what it cost, and waiting for the owner is what leaves a batch open.
-        The owner is told afterwards instead.
+        None when it is not an answer at all, so ordinary conversation falls
+        through to the usual handling. Anyone in the group may answer, because
+        whoever bought the thing knows what it cost, and waiting for the owner
+        is what leaves a batch open; the owner is told afterwards instead.
         """
+        if not message.body:
+            return None
+        questions = await self._open_questions()
+        if not questions:
+            return None
+
+        replied_to = message.reply_to_message
+        hinted = next(
+            (
+                question
+                for question in questions
+                if replied_to is not None and question.question_message_id == replied_to.message_id
+            ),
+            None,
+        )
         reply = parse_reply(message.body)
+
         if not reply.is_usable:
+            # Only worth querying when it was plainly meant as an answer.
+            # Otherwise this is conversation, and the bot should stay out of it.
+            if hinted is None:
+                return None
             await self._say_in_group(message, what_went_wrong(reply))
             return await self._remember(
                 message, Action.IGNORED, f"could not use the answer {message.body!r}"
             )
+
+        asked = _question_answered(reply, hinted, questions)
+        if asked is None:
+            await self._say_in_group(message, _which_one(questions))
+            return await self._remember(
+                message, Action.IGNORED, "which question that answers is not clear"
+            )
+
+        # Logged before anything is filed, so there is a record of what was
+        # said and a redelivered message cannot apply the same answer twice.
+        await self._remember(
+            message, Action.ANSWERED, f"answers the question about message {asked.message_id}"
+        )
 
         verdict = _stored_verdict(asked)
         if verdict is None or verdict.expense is None:
@@ -498,12 +583,7 @@ class ExpensePipeline:
         """
         if self._expenses is None:
             return []
-        since = datetime.now(UTC) - QUESTION_MEMORY
-        try:
-            pending = await self._log.open_questions(since)
-        except Exception:
-            log.exception("could not read back the open questions")
-            return []
+        pending = await self._open_questions()
 
         settled: list[str] = []
         for record in pending:
@@ -524,6 +604,15 @@ class ExpensePipeline:
     def _model_name(self) -> str:
         return self._settings.openai_model
 
+    async def _open_questions(self) -> list[MessageRecord]:
+        """Photos handed to a person lately and not resolved since."""
+        since = datetime.now(UTC) - QUESTION_MEMORY
+        try:
+            return await self._log.open_questions(since)
+        except Exception:
+            log.exception("could not read back the open questions")
+            return []
+
     async def _recent_questions(self, message: Message) -> list[MessageRecord]:
         """Photos given up on lately, which a later question can refer back to.
 
@@ -532,12 +621,7 @@ class ExpensePipeline:
         what makes the question answerable: the shortfall on the transfer and
         the unreadable bill are almost always the same missing number.
         """
-        since = datetime.now(UTC) - QUESTION_MEMORY
-        try:
-            pending = await self._log.open_questions(since)
-        except Exception:
-            log.exception("could not read back recent questions")
-            return []
+        pending = await self._open_questions()
         return [record for record in pending if record.key != (message.chat.id, message.message_id)]
 
     def _question(
