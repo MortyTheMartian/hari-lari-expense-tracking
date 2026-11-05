@@ -13,6 +13,7 @@ this layer twice.
 import asyncio
 import json
 import logging
+from collections import Counter
 from datetime import date, datetime
 from enum import Enum
 from pathlib import Path
@@ -24,7 +25,7 @@ from pydantic import ValidationError
 
 from .categories import Category1, Category2, Category3
 from .config import Settings
-from .schema import ExpenseRecord
+from .schema import ExpenseRecord, history_expense_id, is_ours
 from .store import (
     ExpenseStore,
     JsonlExpenseStore,
@@ -260,16 +261,19 @@ class SheetsWorkbook:
         expenses = []
         for index, values in enumerate(rows, start=2):  # row 1 holds the headers
             row = dict(zip(headers, values, strict=False))
-            # Only rows this service wrote carry an id, which is what keeps the
-            # 437 hand-entered ones out of the matching: they are closed
-            # history, and treating them as awaiting a receipt would let a new
-            # transfer attach itself to one of them.
+            # Only rows this service wrote are offered to matching. The 437
+            # kept by hand are closed history, and treating one as awaiting a
+            # receipt would let a new transfer attach itself to a rent payment
+            # from January. What says so is the `exp_` prefix rather than
+            # whether the cell has anything in it: history has ids of its own
+            # now, and a blank cell should never have been carrying a meaning
+            # this important.
             #
             # The audit does want them. It attaches nothing and only reports, so
             # a double count made by hand is as worth finding as one of ours,
             # and a row with no id is named by where it sits in the sheet.
             identifier = str(row.get("Expense ID") or "").strip()
-            if not identifier and not include_history:
+            if not is_ours(identifier) and not include_history:
                 continue
             try:
                 expenses.append(self._to_record(row, index, identifier or f"row {index}"))
@@ -283,6 +287,44 @@ class SheetsWorkbook:
     def read_all_expenses(self) -> list[ExpenseRecord]:
         """Every row, the hand-kept history included. For checking, not matching."""
         return self._read_expenses(include_history=True)
+
+    def label_history(self, dry_run: bool = False) -> list[tuple[int, str]]:
+        """Give every row kept by hand an id of its own.
+
+        Only the Expense ID column is touched, and only where it is empty, so
+        nothing a person wrote can be disturbed. Returns what was labelled, or
+        what would be, as row number and id.
+        """
+        tab = self.expense_tab
+        headers = self._expense_headers()
+        id_column = headers.index("Expense ID")
+        date_column = headers.index("Expense Date")
+        rows = tab.get_all_values()
+        counts: Counter[str] = Counter()
+
+        column = [str(row[id_column]) if len(row) > id_column else "" for row in rows]
+        labelled: list[tuple[int, str]] = []
+        for index, values in enumerate(rows[1:], start=2):
+            if column[index - 1].strip():
+                continue
+            if not any(str(value).strip() for value in values):
+                # A trailing empty row is not history and needs no name.
+                continue
+            when = _as_date(values[date_column] if len(values) > date_column else "")
+            stamp = f"{when:%Y%m%d}" if when is not None else "undated"
+            counts[stamp] += 1
+            identifier = history_expense_id(when, counts[stamp])
+            column[index - 1] = identifier
+            labelled.append((index, identifier))
+
+        if labelled and not dry_run:
+            # One write for the whole column, rather than 437 of them.
+            tab.update(
+                range_name=f"A2:A{len(rows)}",
+                values=[[value] for value in column[1:]],
+                value_input_option="USER_ENTERED",
+            )
+        return labelled
 
     def _to_record(
         self, row: dict[str, Any], row_number: int, identifier: str | None = None
@@ -315,12 +357,19 @@ class SheetsWorkbook:
         ]
 
     def _append_expense(self, expense: ExpenseRecord) -> None:
+        """Written to the row after the last one holding anything.
+
+        Not appended by the API's own reckoning of where the table ends. That
+        is worked out from the anchor cell, and the anchor was A1, the Expense
+        ID column, which is blank on every row of the hand-kept history. So the
+        table looked one row tall and the first expense landed on row 2, on top
+        of the oldest rent payment in the book. The last row is counted here
+        instead, which does not care which columns happen to be filled.
+        """
         headers = self._expense_headers()
-        self._tab(EXPENSES_TAB).append_row(
-            self._row_values(expense, headers),
-            value_input_option="USER_ENTERED",
-            table_range="A1",
-        )
+        tab = self._tab(EXPENSES_TAB)
+        row = len(tab.get_all_values()) + 1
+        self._write_row(tab, row, self._row_values(expense, headers), len(headers))
 
     def _update_expense(self, expense: ExpenseRecord) -> None:
         if expense.row_number is None:
@@ -334,10 +383,14 @@ class SheetsWorkbook:
             raise ValueError(
                 f"row {expense.row_number} now holds {found!r}, not {expense.expense_id}"
             )
-        last = gspread.utils.rowcol_to_a1(1, len(headers)).rstrip("1")
+        self._write_row(tab, expense.row_number, self._row_values(expense, headers), len(headers))
+
+    @staticmethod
+    def _write_row(tab: gspread.Worksheet, row: int, values: list[Any], width: int) -> None:
+        last = gspread.utils.rowcol_to_a1(1, width).rstrip("1")
         tab.update(
-            range_name=f"A{expense.row_number}:{last}{expense.row_number}",
-            values=[self._row_values(expense, headers)],
+            range_name=f"A{row}:{last}{row}",
+            values=[values],
             value_input_option="USER_ENTERED",
         )
 

@@ -245,9 +245,33 @@ class ExpenseRecord(BaseModel):
         return self.transfer_sent
 
 
+OURS = "exp_"
+BY_HAND = "hist_"
+
+
 def new_expense_id(when: date, suffix: str) -> str:
     """Sortable and short enough to quote in a Telegram message."""
-    return f"exp_{when:%Y%m%d}_{suffix}"
+    return f"{OURS}{when:%Y%m%d}_{suffix}"
+
+
+def history_expense_id(when: date | None, number: int) -> str:
+    """An id for a row that was kept by hand before any of this existed.
+
+    Shaped like the bot's own so the two read alike, and prefixed differently
+    so nothing has to guess which is which.
+    """
+    stamp = f"{when:%Y%m%d}" if when is not None else "undated"
+    return f"{BY_HAND}{stamp}_{number:04d}"
+
+
+def is_ours(expense_id: str) -> bool:
+    """Whether this service wrote the row, and may therefore add to it.
+
+    The one question that decides whether a new transfer can attach itself to
+    a row. It used to be answered by whether the Expense ID cell had anything
+    in it, which made a blank cell in a hand-edited spreadsheet load-bearing.
+    """
+    return expense_id.startswith(OURS)
 
 
 def evidence_for(document_type: "DocumentType") -> Evidence:

@@ -304,6 +304,34 @@ def _config(settings: Settings) -> int:
     return 0
 
 
+async def _label_history(settings: Settings, apply: bool) -> int:
+    """Name the rows kept by hand, so no blank cell has to mean anything.
+
+    Writes nothing but the Expense ID column, and nothing where it is already
+    filled, so a run is safe to repeat and safe to interrupt.
+    """
+    if not settings.has_sheet:
+        print("No spreadsheet is configured, so there is no history to label.")
+        return 1
+
+    workbook = SheetsWorkbook.open(settings)
+    labelled = await asyncio.to_thread(workbook.label_history, not apply)
+    if not labelled:
+        print(f"Every row in {EXPENSES_TAB} already has an id.")
+        return 0
+
+    print(f"{'Labelled' if apply else 'Would label'} {len(labelled)} rows in {EXPENSES_TAB}:")
+    for row, identifier in labelled[:3]:
+        print(f"  row {row}: {identifier}")
+    if len(labelled) > 6:
+        print("  ...")
+    for row, identifier in labelled[-3:]:
+        print(f"  row {row}: {identifier}")
+    if not apply:
+        print("\nNothing was written. Run with --apply to write the ids.")
+    return 0
+
+
 async def _audit(settings: Settings, local: bool) -> int:
     """Read the finished books and say what looks wrong.
 
@@ -449,6 +477,15 @@ def main(argv: list[str] | None = None) -> int:
         "--local", action="store_true", help="read data/expenses.jsonl instead of the spreadsheet"
     )
 
+    label = commands.add_parser(
+        "label-history", help="give the hand-kept rows expense ids of their own"
+    )
+    label.add_argument(
+        "--apply",
+        action="store_true",
+        help="write the ids; without this, only says what it would do",
+    )
+
     clean = commands.add_parser("clean", help="tidy the hand-kept categories and recipients")
     clean.add_argument(
         "--apply",
@@ -480,6 +517,7 @@ def main(argv: list[str] | None = None) -> int:
         "set-webhook": lambda: _set_webhook(settings, args.url),
         "delete-webhook": lambda: _delete_webhook(settings),
         "audit": lambda: _audit(settings, args.local),
+        "label-history": lambda: _label_history(settings, args.apply),
     }
     try:
         return asyncio.run(handlers[args.command]())
