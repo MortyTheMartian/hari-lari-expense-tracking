@@ -227,6 +227,15 @@ class OpenAIAnswerInterpreter:
 
 
 def _user_text(questions: list[OpenQuestion], said: str) -> str:
+    if not questions:
+        # Nothing to route an answer to, so the only thing worth deciding is
+        # whether the bot is being spoken to at all.
+        return (
+            "No questions are waiting.\n\n"
+            f"Someone in the group typed:\n{said}\n\n"
+            "Say whether this was addressed to you about an expense. The intent does not "
+            "matter and cannot be acted on; only `is_an_answer` will be used."
+        )
     waiting = "\n\n".join(question.described() for question in questions)
     return f"Questions waiting:\n\n{waiting}\n\nSomeone in the group typed:\n{said}"
 

@@ -248,6 +248,13 @@ judges was not addressed to the bot at all: the group is a working chat, "who pa
 one?" is people talking to each other, and the bot stays out of it rather than replying to
 everything while a question is open.
 
+An answer is never dropped in silence. If nothing is waiting — because the question was
+already settled, or because the photo it was about never reached the books — the bot says
+so and asks for the photo again. Silence there cannot be told apart from agreement, which
+is how an answer comes to look acted on when it never was. Reading an answer costs about
+$0.00005 and is charged to the message that was answered, so it shows up in the cost per
+expense rather than hiding.
+
 ## Checking the books
 
 `expense-bot audit` reads the finished rows and says what looks wrong. Matching decides

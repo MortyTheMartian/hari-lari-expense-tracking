@@ -376,6 +376,108 @@ async def test_a_sentence_about_two_rows_merges_without_re_reading_the_photo(
     assert not any("needs a person" in text for text in said), "and was not asked again"
 
 
+async def test_a_captioned_photo_is_a_document_even_while_a_question_is_open(
+    telegram, settings, stores
+):
+    """The gardening invoice, captioned "Gardening", sent while a question was
+    open about the kitchen batch.
+
+    The caption was read as an answer to that question, the model could not
+    make it one, and the photo was never downloaded or filed: has_photo true,
+    photo_path null, nothing in the books. A batch is photographed one piece
+    at a time, so a question is open for most of it, and nothing about
+    captioning a photo says it is answering anything.
+    """
+    pipeline = await asked_whether_two_are_one(telegram, settings, stores)
+    pipeline._classify = FakeClassifier(
+        make_result(
+            document_type=DocumentType.BILL,
+            expense=make_expense(
+                amount=830_000, recipient="KETUT SAMPLER", document_date=None, transfer_txn_id=None
+            ),
+        )
+    )
+
+    outcome = await send(pipeline, message_id=3, text="Gardening", with_photo=True)
+
+    assert outcome.action is Action.CREATED_EXPENSE, "read as the document it is"
+    assert any(row["amount_k_idr"] == 830 for row in rows(settings)), "the gardening bill is filed"
+    assert list(settings.photo_dir.glob("*.jpg")), "and its photo was kept"
+
+
+async def test_an_answer_with_nothing_waiting_is_told_so_rather_than_dropped(
+    telegram, settings, stores
+):
+    """The real one: "The gardening invoice and the transfer belong to the
+    same expense." was typed when the bot had no record of either photo.
+
+    It was logged as ignored and nothing was said, so it looked for all the
+    world like it had been acted on. Silence is the one answer the bot must
+    not give here, because there is no way to tell it from agreement.
+    """
+    pipeline = build(
+        telegram,
+        settings,
+        stores,
+        FakeClassifier(make_result()),
+        FakeInterpreter(
+            Understanding(
+                is_an_answer=True,
+                answers_message_id=None,
+                intent=Intent.UNCLEAR,
+                amount_idr=None,
+                confidence=0.3,
+                note="",
+            )
+        ),
+    )
+
+    outcome = await send(
+        pipeline,
+        message_id=1,
+        text='The gardening invoice and the transfer "gardening" belong to the same expense.',
+    )
+
+    assert outcome.action is Action.IGNORED, "there is nothing it could be filed against"
+    [said] = telegram.texts_to(GROUP_CHAT_ID)
+    assert "no question open" in said and "send the photo again" in said
+
+
+async def test_the_group_talking_among_itself_is_left_alone(telegram, settings, stores):
+    """The price of speaking up when nothing is waiting.
+
+    Every message in the group reaches this path, and most of them are people
+    talking to each other. Replying to all of it would be worse than the
+    silence being fixed.
+    """
+    pipeline = build(telegram, settings, stores, FakeClassifier(make_result()))
+
+    outcome = await send(pipeline, message_id=1, text="the delivery is here, who is signing?")
+
+    assert outcome.action is Action.IGNORED
+    assert telegram.texts_to(GROUP_CHAT_ID) == [], "and said nothing"
+
+
+async def test_the_cost_of_reading_an_answer_is_recorded(telegram, settings, stores):
+    """Cost per expense is the number this was built to keep under $0.02.
+
+    An answer read by the model is spend like any other, and charging it to
+    the message that was answered is what keeps it visible.
+    """
+    pipeline = await asked_whether_two_are_one(telegram, settings, stores)
+
+    await send(pipeline, message_id=3, text="They belong to the same expense.")
+
+    logged = [
+        json.loads(line)
+        for line in (settings.data_dir / "log.jsonl").read_text().splitlines()
+        if line.strip()
+    ]
+    answered = [entry for entry in logged if entry["action"] == Action.ANSWERED.value]
+    assert answered, "the answer was recorded"
+    assert all(entry["cost_usd"] > 0 for entry in answered), "with what reading it cost"
+
+
 @pytest.mark.parametrize("answer", ["Same expense", "Ok", "sama"])
 async def test_an_answer_typed_plainly_in_the_group_still_lands(telegram, settings, stores, answer):
     """Replying to the bubble is a gesture people forget on a phone.

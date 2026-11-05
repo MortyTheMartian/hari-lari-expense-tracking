@@ -299,13 +299,17 @@ class ExpensePipeline:
                 Action.DUPLICATE_MESSAGE, f"message {message.message_id} already handled"
             )
 
-        # An answer to a question comes in as a reply, carries no photo, and
-        # would otherwise be dropped as chatter. Checked before the photo test
-        # for that reason, and before the classifier because replaying a
-        # stored reading costs nothing.
-        answered = await self._act_on_answer(message)
-        if answered is not None:
-            return answered
+        # An answer carries no photo and would otherwise be dropped as
+        # chatter, so it is read before the photo test. A message that does
+        # carry a photo is never an answer, whatever its caption says: a
+        # photograph is a new document and has to be read as one. Letting the
+        # caption decide cost the gardening invoice, which arrived captioned
+        # "Gardening" while a question was open, was taken for an answer to
+        # it, and was never downloaded or filed.
+        if message.largest_photo is None:
+            answered = await self._act_on_answer(message)
+            if answered is not None:
+                return answered
 
         if not self._is_candidate(message):
             return await self._remember(message, Action.IGNORED, "no photo and no /expense command")
@@ -568,7 +572,7 @@ class ExpensePipeline:
             return None
         questions = await self._open_questions()
         if not questions:
-            return None
+            return await self._nothing_waiting(message)
 
         asked, intent, amount = await self._understand(message, questions)
         if asked is None:
@@ -576,8 +580,13 @@ class ExpensePipeline:
 
         # Logged before anything is filed, so there is a record of what was
         # said and a redelivered message cannot apply the same answer twice.
+        # The reading is charged to this record, where the cost of answering
+        # belongs: the expense itself was already paid for when it was read.
         await self._remember(
-            message, Action.ANSWERED, f"answers the question about message {asked.message_id}"
+            message,
+            Action.ANSWERED,
+            f"answers the question about message {asked.message_id}",
+            usage=self._last_interpretation.usage if self._last_interpretation else None,
         )
 
         verdict = _stored_verdict(asked)
@@ -722,6 +731,34 @@ class ExpensePipeline:
         self._last_interpretation = interpretation
         return interpretation.understanding
 
+    async def _nothing_waiting(self, message: Message) -> Outcome | None:
+        """Someone answering when there is nothing left to answer.
+
+        Staying silent here reads as agreement: the answer looks sent, and
+        nothing says it was never used. It happens when a question has already
+        been settled, when the bot was restarted, or when the photo it was
+        about never reached the books at all. The model is asked whether it was
+        being spoken to, because most of what goes through a working group chat
+        is not for the bot and replying to all of it would be worse than
+        silence.
+        """
+        if self._interpret is None:
+            return None
+        interpretation = await self._interpret([], message.body)
+        if not interpretation.understanding.is_an_answer:
+            return None
+        await self._say_in_group(
+            message,
+            "I have no question open, so I could not use that. If it was about a photo, "
+            "send the photo again and I will ask about it.",
+        )
+        return await self._remember(
+            message,
+            Action.IGNORED,
+            f"nothing was waiting to answer {message.body!r}",
+            usage=interpretation.usage,
+        )
+
     async def _not_understood(self, message: Message, intent: Intent) -> Outcome:
         """Say what is still missing, so the next answer can settle it."""
         note = ""
@@ -729,7 +766,10 @@ class ExpensePipeline:
             note = self._last_interpretation.understanding.note
         await self._say_in_group(message, note or what_went_wrong(parse_reply(message.body)))
         return await self._remember(
-            message, Action.IGNORED, f"could not use the answer {message.body!r}: {note}"
+            message,
+            Action.IGNORED,
+            f"could not use the answer {message.body!r}: {note}",
+            usage=self._last_interpretation.usage if self._last_interpretation else None,
         )
 
     async def _read_again(self, asked: MessageRecord, said: str) -> ClassificationResult | None:
@@ -963,9 +1003,11 @@ class ExpensePipeline:
         expense_id: str | None = None,
         message_url: str | None = None,
         question_message_id: int | None = None,
+        usage: Usage | None = None,
     ) -> Outcome:
         verdict: Classification | None = result.classification if result else None
-        usage: Usage | None = result.usage if result else None
+        if result is not None:
+            usage = result.usage
         await self._log.record(
             MessageRecord(
                 question_message_id=question_message_id,
