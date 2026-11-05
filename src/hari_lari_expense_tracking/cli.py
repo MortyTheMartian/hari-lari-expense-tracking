@@ -16,6 +16,7 @@ from pathlib import Path
 from .audit import audit, summarise
 from .classifier import build_classifier
 from .config import Settings, get_settings
+from .interpret import build_interpreter
 from .pipeline import ExpensePipeline
 from .pricing import MODEL_RATES
 from .review import clean_spreadsheet
@@ -85,6 +86,7 @@ async def _poll(settings: Settings, local: bool) -> int:
             settings,
             classifier=build_classifier(settings),
             expenses=expenses,
+            interpreter=build_interpreter(settings),
         )
         watching = settings.telegram_group_chat_id or "every chat (no group id set yet)"
         print(f"Polling. Watching: {watching}. Photos go to {settings.photo_dir}/")

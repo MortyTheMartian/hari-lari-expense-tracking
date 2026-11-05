@@ -14,6 +14,7 @@ import json
 
 import pytest
 
+from hari_lari_expense_tracking.interpret import Intent, Understanding
 from hari_lari_expense_tracking.pipeline import ExpensePipeline
 from hari_lari_expense_tracking.schema import (
     Action,
@@ -25,7 +26,14 @@ from hari_lari_expense_tracking.schema import (
 from hari_lari_expense_tracking.store import JsonlExpenseStore, JsonlMessageLog
 from hari_lari_expense_tracking.telegram import Update
 
-from .conftest import GROUP_CHAT_ID, OWNER_CHAT_ID, FakeClassifier, make_expense, make_result
+from .conftest import (
+    GROUP_CHAT_ID,
+    OWNER_CHAT_ID,
+    FakeClassifier,
+    FakeInterpreter,
+    make_expense,
+    make_result,
+)
 
 
 @pytest.fixture
@@ -36,7 +44,7 @@ def stores(settings):
     )
 
 
-def build(telegram, settings, stores, classifier) -> ExpensePipeline:
+def build(telegram, settings, stores, classifier, interpreter=None) -> ExpensePipeline:
     messages, expenses = stores
     return ExpensePipeline(
         telegram=telegram,
@@ -44,6 +52,7 @@ def build(telegram, settings, stores, classifier) -> ExpensePipeline:
         settings=settings,
         classifier=classifier,
         expenses=expenses,
+        interpreter=interpreter if interpreter is not None else FakeInterpreter(),
     )
 
 
@@ -287,14 +296,13 @@ async def test_a_sentence_reclassifies_the_whole_expense(telegram, settings, sto
     assert "kitchen knife" in corrected["comment"], "the correction shows in the sheet"
 
 
-async def test_ok_to_a_merge_question_merges_rather_than_filing_a_row(telegram, settings, stores):
+async def asked_whether_two_are_one(telegram, settings, stores, interpreter=None):
     """A till receipt and the transfer paying it back, eight days apart.
 
-    The amounts agree to the rupiah, so the bot asks instead of guessing, and
-    "ok" has to mean the merge it proposed. Creating a row instead is the very
-    double count the question was raised to prevent.
+    The amounts agree to the rupiah, so the bot asks instead of guessing. This
+    is the real 533,775 pair that was filed as two rows for the same money.
     """
-    pipeline = build(telegram, settings, stores, FakeClassifier(make_result()))
+    pipeline = build(telegram, settings, stores, FakeClassifier(make_result()), interpreter)
     pipeline._classify = FakeClassifier(
         make_result(
             document_type=DocumentType.BILL,
@@ -316,13 +324,86 @@ async def test_ok_to_a_merge_question_merges_rather_than_filing_a_row(telegram, 
     )
     asked = await send(pipeline, message_id=2, with_photo=True)
     assert asked.action is Action.ASKED_HUMAN, "not quietly filed a second time"
+    return pipeline
+
+
+def merged_into_one(settings) -> dict:
+    [one] = rows(settings)
+    assert one["amount_k_idr"] == 534, "one expense, not two"
+    assert one["bill_photo_url"] and one["transfer_photo_url"], "with both halves on it"
+    return one
+
+
+async def test_ok_to_a_merge_question_merges_rather_than_filing_a_row(telegram, settings, stores):
+    """ "ok" has to mean the merge that was proposed.
+
+    Creating a row instead is the very double count the question was raised to
+    prevent.
+    """
+    pipeline = await asked_whether_two_are_one(telegram, settings, stores)
 
     outcome = await send(pipeline, message_id=3, text="ok", reply_to=telegram.last_question_id)
 
     assert outcome.action is Action.ENRICHED_EXPENSE
-    [one] = rows(settings)
-    assert one["amount_k_idr"] == 534, "one expense, not two"
-    assert one["bill_photo_url"] and one["transfer_photo_url"], "with both halves on it"
+    merged_into_one(settings)
+
+
+async def test_a_sentence_about_two_rows_merges_without_re_reading_the_photo(
+    telegram, settings, stores
+):
+    """ "They belong to the same expense." was typed and nothing was filed.
+
+    It read as a correction because it was prose, so the photograph went back
+    to the model, which of course still could not tell which rows go together,
+    and the same question was asked a second time. No amount of re-reading a
+    bank screenshot answers a question about which rows belong to each other.
+    """
+    pipeline = await asked_whether_two_are_one(telegram, settings, stores)
+    read_before = len(pipeline._classify.calls)
+    asked_before = len(telegram.texts_to(GROUP_CHAT_ID))
+
+    outcome = await send(
+        pipeline,
+        message_id=3,
+        text="They belong to the same expense.",
+        reply_to=telegram.last_question_id,
+    )
+
+    assert outcome.action is Action.ENRICHED_EXPENSE
+    merged_into_one(settings)
+    assert len(pipeline._classify.calls) == read_before, "the photo was not read again"
+    said = telegram.texts_to(GROUP_CHAT_ID)[asked_before:]
+    assert not any("needs a person" in text for text in said), "and was not asked again"
+
+
+@pytest.mark.parametrize("answer", ["Same expense", "Ok", "sama"])
+async def test_an_answer_typed_plainly_in_the_group_still_lands(telegram, settings, stores, answer):
+    """Replying to the bubble is a gesture people forget on a phone.
+
+    "Same expense" and "Ok" were both typed straight into the group and both
+    ignored, leaving the double count standing. With one question waiting
+    there is nothing else they could be about.
+    """
+    pipeline = await asked_whether_two_are_one(
+        telegram,
+        settings,
+        stores,
+        FakeInterpreter(
+            Understanding(
+                is_an_answer=True,
+                answers_message_id=2,
+                intent=Intent.AGREES,
+                amount_idr=None,
+                confidence=0.9,
+                note="They are two halves of one expense.",
+            )
+        ),
+    )
+
+    outcome = await send(pipeline, message_id=3, text=answer)
+
+    assert outcome.action is Action.ENRICHED_EXPENSE
+    merged_into_one(settings)
 
 
 async def test_a_sentence_falls_back_to_its_figure_when_the_photo_is_gone(

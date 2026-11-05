@@ -220,23 +220,33 @@ photos are: a direct message would mean scrolling back to the group to see what 
 about. Anyone may answer, since whoever bought the thing knows what it cost, and the
 owner is told afterwards what was said and by whom.
 
-Short answers are read here, for nothing. "ok" files what was read, "no" keeps it out of
-the books, "alone" files a transfer as its own expense, and a bare total like `260k` or
-`Rp 260.000` corrects the amount. A figure is always taken as a bill's: a transfer's total
-is machine-printed on a bank screenshot and is never the thing in doubt, so an amount typed
+There is no vocabulary to learn. The unmistakable answers are read here for nothing — "ok"
+files what was read, "no" keeps it out of the books, "alone" files a transfer as its own
+expense, and a bare total like `260k` or `Rp 260.000` corrects the amount — but anything
+else goes to the model, which is given every waiting question as it was put to the group
+and infers what was meant and which question it was about. "They belong to the same
+expense", "sama", "that one was paid directly" and "it was 2.5jt" all land, and none of
+them is a keyword. Reading an answer costs well under a hundredth of a cent.
+
+A figure is always taken as a bill's, however it arrives: a transfer's total is
+machine-printed on a bank screenshot and is never the thing in doubt, so an amount typed
 under a transfer corrects the bill missing from its batch.
 
-Anything longer goes back to the model with the photo. "The Restoware bill is 260k for a
+The model is told what the question asked, which is what tells a yes/no apart from a
+correction — "are these two halves of one expense?" cannot be answered by re-reading a
+bank screenshot, and trying got the same question asked twice. Only an answer that says
+more than a figure sends the photo back to the model. "The Restoware bill is 260k for a
 kitchen knife" corrects the shop and what was bought as well as the total, and the reading
 that prompted the question is usually wrong about all three. Re-reading also keeps the date
 and the payment reference nobody would type out, and lets the model object: if the answer
 says 260k and the total plainly reads 2,600,000, it says so and asks again rather than
 filing either figure. A re-reading costs about $0.001.
 
-A reply to the question is always read as an answer. A message that does not use the reply
-gesture is only read as one if it contains a figure, because "ok", "ya" and "no" are among
-the commonest words in any group chat and the bot must not take over a conversation it was
-never part of.
+Below 0.75 confidence nothing is filed and the question is asked again, because one more
+message is cheaper than a wrong figure in the books. The exception is a message the model
+judges was not addressed to the bot at all: the group is a working chat, "who paid for this
+one?" is people talking to each other, and the bot stays out of it rather than replying to
+everything while a question is open.
 
 ## Checking the books
 

@@ -17,6 +17,13 @@ from pydantic import ValidationError
 from .classifier import ClassificationResult
 from .config import Settings
 from .expenses import build_expense, merge_evidence, settle_with_transfer
+from .interpret import (
+    Intent,
+    Interpretation,
+    OpenAIAnswerInterpreter,
+    OpenQuestion,
+    Understanding,
+)
 from .matching import Match, MatchKind, find_match
 from .pricing import Usage
 from .prompt import correction_caption
@@ -87,25 +94,40 @@ def _stored_verdict(asked: MessageRecord) -> Classification | None:
         return None
 
 
-def _apply(verdict: Classification, reply: Reply) -> Classification:
+def _plainly(reply: Reply) -> Intent | None:
+    """What the parser can tell on its own, free and instantly.
+
+    Only the unmistakable short answers. Anything that reads as prose is left
+    to the model, which is the whole reason this is not a keyword list.
+    """
+    if reply.answer is Answer.CONFIRM:
+        return Intent.AGREES
+    if reply.answer is Answer.ALONE:
+        return Intent.ITS_OWN_EXPENSE
+    if reply.answer is Answer.REJECT:
+        return Intent.NOT_AN_EXPENSE
+    if reply.answer is Answer.AMOUNT:
+        return Intent.CORRECTS_THE_READING
+    return None
+
+
+def _with_amount(verdict: Classification, amount_idr: int | None, said: str) -> Classification:
     """A person's correction over the top of what the model read.
 
-    All this can take from a sentence is the figure, so it is the fallback for
+    All this can take from an answer is the figure, so it is the fallback for
     when the photo cannot go back to the model, not the usual path.
     """
     expense = verdict.expense
-    if reply.amount_idr is not None and expense is not None:
+    if amount_idr is not None and expense is not None:
         # The currency goes with the amount: a total typed into the group is
         # rupiah, whatever the model thought it was looking at.
-        expense = expense.model_copy(
-            update={"amount": float(reply.amount_idr or 0), "currency": Currency.IDR}
-        )
+        expense = expense.model_copy(update={"amount": float(amount_idr), "currency": Currency.IDR})
     return verdict.model_copy(
         update={
             "expense": expense,
             "kind": MessageKind.EXPENSE,
             "confidence": 1.0,
-            "note": f"{verdict.note} Corrected in the group: {reply.said}.",
+            "note": f"{verdict.note} Corrected in the group: {said}.",
         }
     )
 
@@ -122,12 +144,10 @@ def _question_answered(
     transfer, which is what previously turned a 980 k transfer into a 260 k one.
     """
     if reply.amount_idr is not None or reply.candidates:
-        if hinted is not None and hinted.is_about_a_bill:
-            return hinted
-        bills = [question for question in questions if question.is_about_a_bill]
-        if len(bills) == 1:
-            return bills[0]
-        if hinted is not None and not bills:
+        bill = _the_bill_among(hinted, questions)
+        if bill is not None:
+            return bill
+        if hinted is not None and not any(q.is_about_a_bill for q in questions):
             # Nothing but transfers are open, so the figure is this one's own.
             return hinted
         return None
@@ -135,6 +155,41 @@ def _question_answered(
     if hinted is not None:
         return hinted
     return questions[0] if len(questions) == 1 else None
+
+
+def _describe(question: MessageRecord) -> OpenQuestion:
+    """One waiting question, as it was put to the group.
+
+    Nothing is worked out again here. The reason a question was asked already
+    names everything an answer could be about, including the row a merge was
+    proposed with and both of its dates, so re-deriving that would only risk
+    saying something different from what the group was actually asked.
+    """
+    verdict = _stored_verdict(question)
+    expense = verdict.expense if verdict is not None else None
+    return OpenQuestion(
+        message_id=question.message_id,
+        about=question.summary,
+        asked=question.detail,
+        amount_k_idr=int(expense.amount / 1000) if expense and expense.amount else None,
+    )
+
+
+def _the_bill_among(
+    preferred: MessageRecord | None, questions: list[MessageRecord]
+) -> MessageRecord | None:
+    """The bill question a figure belongs to, if there is no doubt which.
+
+    A transfer's total is machine-printed on a bank screenshot and is never the
+    thing in doubt, and the question raised about one asks for the total of the
+    bill missing from its batch. So a figure goes to the bill even when it was
+    typed under the transfer, which is what turned a 980 k transfer into a
+    260 k one.
+    """
+    if preferred is not None and preferred.is_about_a_bill:
+        return preferred
+    bills = [question for question in questions if question.is_about_a_bill]
+    return bills[0] if len(bills) == 1 else None
 
 
 def _which_one(questions: list[MessageRecord]) -> str:
@@ -208,6 +263,7 @@ class ExpensePipeline:
         classifier: Classifier | None = None,
         expenses: ExpenseStore | None = None,
         recipients: RecipientBook | None = None,
+        interpreter: "OpenAIAnswerInterpreter | None" = None,
     ) -> None:
         self._telegram = telegram
         self._log = message_log
@@ -215,6 +271,8 @@ class ExpensePipeline:
         self._classify = classifier
         self._expenses = expenses
         self._recipients = recipients or RecipientBook.from_csv(settings.recipient_aliases_file)
+        self._interpret = interpreter
+        self._last_interpretation: Interpretation | None = None
 
     async def handle(self, update: Update) -> Outcome:
         message = update.effective_message
@@ -393,7 +451,12 @@ class ExpensePipeline:
             return await self._remember(
                 message,
                 Action.ENRICHED_EXPENSE,
-                match.reason,
+                # What happened, not why it was ever in doubt. The doubt is
+                # already recorded against the question that was asked, and
+                # repeating it back as a confirmation reads like being asked
+                # the same thing twice.
+                f"{merged.expense_id}: {merged.amount_k_idr} k IDR to {merged.vendor} "
+                f"now has {_evidence_held(merged)}",
                 photo_path,
                 result=result,
                 expense_id=merged.expense_id,
@@ -507,36 +570,9 @@ class ExpensePipeline:
         if not questions:
             return None
 
-        replied_to = message.reply_to_message
-        hinted = next(
-            (
-                question
-                for question in questions
-                if replied_to is not None and question.question_message_id == replied_to.message_id
-            ),
-            None,
-        )
-        reply = parse_reply(message.body)
-
-        if hinted is None and reply.amount_idr is None:
-            # Nobody used the reply gesture, so only a figure is unmistakable.
-            # "ok", "ya" and "no" are among the commonest words in any group
-            # chat, and the bot must not take over a conversation it was never
-            # part of on the strength of one of them.
-            return None
-
-        if not reply.is_usable:
-            await self._say_in_group(message, what_went_wrong(reply))
-            return await self._remember(
-                message, Action.IGNORED, f"could not use the answer {message.body!r}"
-            )
-
-        asked = _question_answered(reply, hinted, questions)
+        asked, intent, amount = await self._understand(message, questions)
         if asked is None:
-            await self._say_in_group(message, _which_one(questions))
-            return await self._remember(
-                message, Action.IGNORED, "which question that answers is not clear"
-            )
+            return None if intent is None else await self._not_understood(message, intent)
 
         # Logged before anything is filed, so there is a record of what was
         # said and a redelivered message cannot apply the same answer twice.
@@ -553,7 +589,7 @@ class ExpensePipeline:
                 message, Action.IGNORED, "the question has no reading left to correct"
             )
 
-        if reply.answer is Answer.REJECT:
+        if intent is Intent.NOT_AN_EXPENSE:
             await self._say_in_group(message, "Right, leaving it out of the books.")
             await self._tell_owner(_answer_notice(message, asked, "not an expense"))
             return await self._remember(
@@ -562,37 +598,41 @@ class ExpensePipeline:
 
         receipt = _message_from(asked)
         corrected = None
-        if reply.needs_reading:
-            corrected = await self._read_again(asked, reply)
+        if intent is Intent.CORRECTS_THE_READING and parse_reply(message.body).needs_reading:
+            # Only here does the photo go back to the model: when the answer
+            # says more than a figure, so there is something in it a parser
+            # cannot take. An answer about which rows belong together is not
+            # something re-reading a photograph can settle, and trying cost a
+            # question asked twice. A bare "260k" needs no reading either.
+            corrected = await self._read_again(asked, message.body)
             if corrected is not None and corrected.classification.expense is None:
-                # The photo was read again with the answer beside it and the
-                # answer settled nothing, which only the model can tell. Its
-                # note says what is still missing, so that becomes the question.
                 return await self._ask_again(message, asked, corrected)
         if corrected is None:
             corrected = ClassificationResult(
-                _apply(verdict, reply), Usage(self._model_name(), 0, 0, 0, 0)
+                _with_amount(verdict, amount, message.body),
+                Usage(self._model_name(), 0, 0, 0, 0),
             )
 
         # On the row itself, so that a corrected figure is obvious to anyone
         # reading the spreadsheet rather than only to anyone reading the log.
-        comment = f"{message.sender_label}: {reply.said}"
+        comment = f"{message.sender_label}: {message.body}"
 
-        if reply.answer is Answer.ALONE:
-            # Said to settle a transfer that may have been reimbursing a bill:
-            # it is its own expense, so it must not merge into anything.
+        if intent is Intent.ITS_OWN_EXPENSE:
+            # Said of a transfer the bot suspected was reimbursing a bill: it is
+            # its own expense, so it must not merge into anything.
             outcome = await self._create_regardless(
                 receipt, corrected, asked.photo_path, comment=comment
             )
         else:
-            # "ok" means do what was proposed, which may be a merge rather than
-            # a new row, so matching runs and the same doubt is not raised again.
+            # Agreeing means do what was proposed, which may be a merge rather
+            # than a new row, so matching runs and the same doubt is not raised
+            # again. A correction goes through matching afresh.
             outcome = await self._file_expense(
                 receipt,
                 corrected,
                 asked.photo_path,
                 comment=comment,
-                confirmed=reply.answer is Answer.CONFIRM,
+                confirmed=intent is Intent.AGREES,
             )
 
         settled = await self._reconsider_open_questions(receipt)
@@ -600,7 +640,99 @@ class ExpensePipeline:
         await self._tell_owner(_answer_notice(message, asked, outcome.detail))
         return outcome
 
-    async def _read_again(self, asked: MessageRecord, reply: Reply) -> ClassificationResult | None:
+    async def _understand(
+        self, message: Message, questions: list[MessageRecord]
+    ) -> tuple[MessageRecord | None, Intent | None, int | None]:
+        """Which question a message answers, what it means, and any total.
+
+        A question and an intent of None together mean this was not an answer
+        at all, so ordinary conversation falls through untouched. An intent
+        without a question means it was meant as one and could not be used.
+
+        The plain cases are settled here for nothing: one question waiting and
+        a reply of "ok" or "260k" needs no help. Everything else is read by the
+        model, because three times a keyword list has thrown away an answer
+        that any person would have understood.
+        """
+        self._last_interpretation = None
+        replied_to = message.reply_to_message
+        hinted = next(
+            (
+                question
+                for question in questions
+                if replied_to is not None and question.question_message_id == replied_to.message_id
+            ),
+            None,
+        )
+        reply = parse_reply(message.body)
+        settled = _plainly(reply)
+
+        if settled is not None and not reply.needs_reading:
+            # Still by the rule that a figure describes a bill, so a total
+            # typed under a transfer corrects the bill missing from its batch.
+            routed = _question_answered(reply, hinted, questions)
+            if routed is not None:
+                return routed, settled, reply.amount_idr
+
+        if self._interpret is None:
+            # No model to ask, so the parser's verdict stands or nothing does.
+            if settled is not None and hinted is not None:
+                return hinted, settled, reply.amount_idr
+            # A reply to the question was meant as an answer even when it
+            # cannot be used, so it is queried rather than passed over.
+            return (None, Intent.UNCLEAR, None) if hinted is not None else (None, None, None)
+
+        understanding = await self._read_the_answer(message, questions, hinted)
+        if not understanding.is_sure:
+            # Asked again when it was plainly meant for the bot, because the
+            # person can then say more. Left alone when it was not: the group
+            # is a working chat and most of what goes through it is people
+            # talking to each other.
+            if hinted is not None or understanding.is_an_answer:
+                return None, Intent.UNCLEAR, None
+            return None, None, None
+
+        answered = next(
+            (
+                question
+                for question in questions
+                if question.message_id == understanding.answers_message_id
+            ),
+            hinted,
+        )
+        if understanding.amount_idr is not None:
+            # By the same rule the parser follows: a figure describes a bill,
+            # never the bank screenshot that reimbursed it.
+            answered = _the_bill_among(answered, questions) or answered
+        if answered is None:
+            return None, Intent.UNCLEAR, None
+        return answered, understanding.intent, understanding.amount_idr
+
+    async def _read_the_answer(
+        self, message: Message, questions: list[MessageRecord], hinted: MessageRecord | None
+    ) -> "Understanding":
+        """Put the waiting questions and the typed message to the model."""
+        assert self._interpret is not None
+        said = message.body
+        if hinted is not None:
+            # Which question they replied to is the strongest thing we know, so
+            # it is said rather than left to be inferred from the words.
+            said = f"{said}\n(typed as a reply to the question about message {hinted.message_id})"
+        interpretation = await self._interpret([_describe(q) for q in questions], said)
+        self._last_interpretation = interpretation
+        return interpretation.understanding
+
+    async def _not_understood(self, message: Message, intent: Intent) -> Outcome:
+        """Say what is still missing, so the next answer can settle it."""
+        note = ""
+        if self._last_interpretation is not None:
+            note = self._last_interpretation.understanding.note
+        await self._say_in_group(message, note or what_went_wrong(parse_reply(message.body)))
+        return await self._remember(
+            message, Action.IGNORED, f"could not use the answer {message.body!r}: {note}"
+        )
+
+    async def _read_again(self, asked: MessageRecord, said: str) -> ClassificationResult | None:
         """Read the photo again, with what the person said beside it.
 
         A sentence corrects more than the total. "The Restoware bill is 260k
@@ -622,7 +754,7 @@ class ExpensePipeline:
             log.warning("cannot re-read %s, so applying the answer as typed", asked.photo_path)
             return None
 
-        caption = correction_caption(said=reply.said, asked=asked.summary, caption=asked.body)
+        caption = correction_caption(said=said, asked=asked.summary, caption=asked.body)
         try:
             result = await self._classify(image, caption)
         except Exception:
@@ -637,7 +769,7 @@ class ExpensePipeline:
             result.usage.summary(),
         )
         return ClassificationResult(
-            verdict.model_copy(update={"note": f"{verdict.note} Said in the group: {reply.said}"}),
+            verdict.model_copy(update={"note": f"{verdict.note} Said in the group: {said}"}),
             result.usage,
         )
 

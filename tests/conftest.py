@@ -5,7 +5,14 @@ import pytest
 from hari_lari_expense_tracking.categories import Category1, Category2
 from hari_lari_expense_tracking.classifier import ClassificationResult
 from hari_lari_expense_tracking.config import Settings
+from hari_lari_expense_tracking.interpret import (
+    Intent,
+    Interpretation,
+    OpenQuestion,
+    Understanding,
+)
 from hari_lari_expense_tracking.pricing import Usage
+from hari_lari_expense_tracking.replies import find_amounts
 from hari_lari_expense_tracking.schema import (
     Classification,
     Currency,
@@ -78,6 +85,56 @@ class FakeClassifier:
     async def __call__(self, image: bytes | None, caption: str) -> ClassificationResult:
         self.calls.append((image, caption))
         return self.result
+
+
+class FakeInterpreter:
+    """Reads a typed answer the way the model is asked to.
+
+    The default is deliberately literal rather than clever, and refuses
+    anything it cannot be sure of, so that a test which depends on a sentence
+    being understood has to say what the reading is. Inferring meaning is the
+    model's job and the point of not pretending a double can do it.
+    """
+
+    AGREEMENT = ("same expense", "belong", "that is the one")
+
+    def __init__(self, understanding: Understanding | None = None) -> None:
+        self.understanding = understanding
+        self.calls: list[tuple[list[OpenQuestion], str]] = []
+
+    async def __call__(self, questions, said: str) -> Interpretation:
+        self.calls.append((questions, said))
+        understanding = self.understanding or self._literally(questions, said)
+        return Interpretation(understanding, make_usage())
+
+    def _literally(self, questions, said: str) -> Understanding:
+        figures = find_amounts(said)
+        lowered = said.casefold()
+        if len(figures) == 1:
+            intent, amount, sure = Intent.CORRECTS_THE_READING, figures[0], 0.95
+        elif any(phrase in lowered for phrase in self.AGREEMENT):
+            intent, amount, sure = Intent.AGREES, None, 0.95
+        else:
+            intent, amount, sure = Intent.UNCLEAR, None, 0.1
+        return Understanding(
+            is_an_answer=intent is not Intent.UNCLEAR,
+            answers_message_id=questions[0].message_id if questions else None,
+            intent=intent,
+            amount_idr=amount,
+            confidence=sure,
+            # Left empty so the pipeline's own wording is what gets asserted.
+            note="",
+        )
+
+
+def make_usage(model: str = "gpt-6-luna") -> Usage:
+    return Usage(
+        model=model,
+        input_tokens=600,
+        cached_input_tokens=400,
+        output_tokens=90,
+        reasoning_tokens=40,
+    )
 
 
 @pytest.fixture(autouse=True)
