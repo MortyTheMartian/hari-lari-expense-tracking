@@ -11,6 +11,7 @@ import asyncio
 import json
 import logging
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 
 from .audit import audit, summarise
@@ -28,7 +29,7 @@ from .sheets import (
     build_stores,
     service_account_email,
 )
-from .telegram import Message, TelegramClient, supports_permalinks
+from .telegram import Message, TelegramClient, Update, supports_permalinks
 
 
 def _configure_logging(verbose: bool) -> None:
@@ -101,7 +102,7 @@ async def _poll(settings: Settings, local: bool) -> int:
         offset: int | None = None
         announced: set[int] = set()
         while True:
-            for update in await telegram.get_updates(offset=offset):
+            for update in await _updates_despite_the_network(telegram, offset):
                 offset = update.update_id + 1
                 message = update.effective_message
                 where = _describe_chat(message)
@@ -114,6 +115,33 @@ async def _poll(settings: Settings, local: bool) -> int:
                 print(f"  {where} from {who}: {outcome}")
                 if message is not None:
                     _announce_chat(settings, message, announced)
+
+
+async def _updates_despite_the_network(
+    telegram: TelegramClient, offset: int | None, waits: Sequence[float] = (1, 2, 5, 10, 30)
+) -> list[Update]:
+    """Whatever is waiting, once the network agrees to say.
+
+    A dropped long poll used to end the run. The loop caught failures from
+    handling a message but not from the call that fetches them, which is the
+    one call that reaches the network on every pass, so an hour of watching
+    could be ended by a few seconds of bad wifi -- and the bot looked to the
+    group exactly as it looks when there is simply nothing to do.
+
+    Waits a little longer after each failure, then keeps trying at that
+    interval. Giving up is not better than waiting: Telegram holds an
+    unconsumed update for a day, so the receipt sent during the outage is
+    still there whenever the connection comes back.
+    """
+    attempt = 0
+    while True:
+        try:
+            return await telegram.get_updates(offset=offset)
+        except Exception as exc:  # noqa: BLE001 - the network is not a reason to stop
+            wait = waits[min(attempt, len(waits) - 1)]
+            print(f"  cannot reach Telegram ({type(exc).__name__}), trying again in {wait:g}s")
+            attempt += 1
+            await asyncio.sleep(wait)
 
 
 def _announce_chat(settings: Settings, message: Message, announced: set[int]) -> None:

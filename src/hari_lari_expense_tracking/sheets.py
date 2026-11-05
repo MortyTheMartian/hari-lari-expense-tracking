@@ -81,6 +81,14 @@ MESSAGE_LOG_COLUMNS = [
     "expense_id",
     "question_message_id",
     "message_url",
+    # Where the photo was put, which is how a question asked an hour ago can
+    # still be acted on. Left out of this list at first, so the spreadsheet
+    # remembered that a message had a photo but not where it went, and every
+    # answer that needed a second look at the document got none: a split could
+    # not be read at all, and a correction quietly fell back to the figure as
+    # typed. The tests never saw it because they log to a file, which keeps
+    # whatever it is given.
+    "photo_path",
     "model",
     "input_tokens",
     "cached_input_tokens",
@@ -220,17 +228,24 @@ class SheetsWorkbook:
         return created
 
     def _refresh_log_headers(self) -> list[str]:
-        """Bring an empty log's headers up to date with the columns in use.
+        """Bring the log's headers up to date with the columns in use.
 
         This tab belongs to the service rather than to anyone's bookkeeping, so
-        while it holds nothing the headers can simply be rewritten. Once there
-        are rows in it, a mismatch is a migration and not something to do
-        silently, so it is reported instead.
+        while it holds nothing the headers can simply be rewritten.
+
+        Once there are rows in it, only one change is made: columns added on
+        the end. Rows are read and written by header name, so an older row
+        simply has nothing under a new column, which is the truth about it.
+        Anything else -- a column renamed, removed or moved -- would silently
+        change what existing rows say, so it is reported as a migration rather
+        than done.
         """
         worksheet = self._tab(MESSAGE_LOG_TAB)
-        if worksheet.row_values(1) == MESSAGE_LOG_COLUMNS:
+        found = worksheet.row_values(1)
+        if found == MESSAGE_LOG_COLUMNS:
             return []
-        if len(worksheet.get_all_values()) > 1:
+        added = MESSAGE_LOG_COLUMNS[len(found) :]
+        if found and MESSAGE_LOG_COLUMNS[: len(found)] != found:
             raise ValueError(
                 f"{MESSAGE_LOG_TAB} has rows under different headers. Expected "
                 f"{', '.join(MESSAGE_LOG_COLUMNS)}"
@@ -239,6 +254,8 @@ class SheetsWorkbook:
             worksheet.add_cols(len(MESSAGE_LOG_COLUMNS) - worksheet.col_count)
         worksheet.update(range_name="A1", values=[MESSAGE_LOG_COLUMNS])
         worksheet.freeze(rows=1)
+        if added and len(worksheet.get_all_values()) > 1:
+            return [f"{MESSAGE_LOG_TAB} (added {', '.join(added)})"]
         return [f"{MESSAGE_LOG_TAB} (headers refreshed)"]
 
     def _tab(self, title: str) -> gspread.Worksheet:
