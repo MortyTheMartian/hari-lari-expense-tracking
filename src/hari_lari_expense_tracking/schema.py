@@ -248,6 +248,18 @@ class ExpenseRecord(BaseModel):
 OURS = "exp_"
 BY_HAND = "hist_"
 
+# How a row says it is one part of a payment that was divided, written at the
+# front of its comment. Two shares of one transfer have the same amount, payee
+# and day whenever the split is even, which is exactly what filing the same
+# receipt twice looks like, and nothing else in the sheet tells them apart.
+# Said outright rather than inferred: a shared transaction id means both, and
+# an audit that cannot distinguish them has to cry wolf on every even split.
+SHARE_OF_A_PAYMENT = "one share of a divided payment"
+
+
+def is_a_share(comment: str) -> bool:
+    return comment.startswith(SHARE_OF_A_PAYMENT)
+
 
 def new_expense_id(when: date, suffix: str) -> str:
     """Sortable and short enough to quote in a Telegram message."""

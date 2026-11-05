@@ -32,6 +32,7 @@ from .recipients import RecipientBook
 from .replies import Answer, Reply, parse_reply, what_went_wrong
 from .schema import (
     LOCAL_TZ,
+    SHARE_OF_A_PAYMENT,
     Action,
     Classification,
     Currency,
@@ -921,7 +922,7 @@ class ExpensePipeline:
             )
 
         receipt = _message_from(asked)
-        comment = f"split by {message.sender_label}: {message.body}"
+        comment = f"{SHARE_OF_A_PAYMENT}, split by {message.sender_label}: {message.body}"
         filed: list[Outcome] = []
         for share in shares:
             reading = await self._read_share(asked, share, message.body)

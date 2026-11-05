@@ -12,7 +12,7 @@ import pytest
 
 from hari_lari_expense_tracking.audit import Suspicion, audit, summarise
 from hari_lari_expense_tracking.categories import Category1, Category2
-from hari_lari_expense_tracking.schema import ExpenseRecord
+from hari_lari_expense_tracking.schema import SHARE_OF_A_PAYMENT, ExpenseRecord
 
 TODAY = date(2026, 11, 5)
 
@@ -26,6 +26,8 @@ def row(
     bill=False,
     transfer=False,
     photos=True,
+    comment="",
+    transfer_txn_id="",
 ) -> ExpenseRecord:
     return ExpenseRecord(
         expense_id=expense_id,
@@ -38,8 +40,22 @@ def row(
         bill_sent=bill,
         transfer_sent=transfer,
         amount_k_idr=amount_k_idr,
+        comment=comment,
+        transfer_txn_id=transfer_txn_id,
         bill_photo_url="https://t.me/c/1/1" if photos and bill else None,
         transfer_photo_url="https://t.me/c/1/2" if photos and transfer else None,
+    )
+
+
+def a_share(expense_id: str, txn: str = "TVA2268776500") -> ExpenseRecord:
+    """Half of a 7,000 k wage transfer, as the splitting writes it."""
+    return row(
+        expense_id=expense_id,
+        amount_k_idr=3_500,
+        vendor="DNID YUDXXXXX",
+        transfer=True,
+        comment=f"{SHARE_OF_A_PAYMENT}, split by @owner: half each",
+        transfer_txn_id=txn,
     )
 
 
@@ -160,6 +176,33 @@ def test_the_same_amount_to_the_same_party_on_one_day_is_worth_a_look():
 
     assert kinds(findings) == [Suspicion.REPEATED_AMOUNT]
     assert "one purchase filed 2 times" in findings[0].why
+
+
+def test_two_halves_of_a_divided_payment_are_not_the_same_purchase_twice():
+    """An even split is the ordinary case and must not raise anything.
+
+    Half the wages to the cook and half to the builder gives two rows with
+    the same amount, payee and day, which is the shape of a double filing.
+    Left unexcused, every 50/50 split would cry wolf -- and a check nobody
+    reads finds nothing.
+    """
+    findings = audit([a_share("exp_one"), a_share("exp_two")], as_of=TODAY)
+
+    assert findings == []
+
+
+def test_a_receipt_filed_twice_is_still_caught_when_it_says_it_is_a_share():
+    """The excuse needs both halves, so a copied comment is not enough.
+
+    A duplicate carries the same transaction id as a share does, and could
+    carry the same comment if a row were copied, so neither on its own may
+    buy silence.
+    """
+    findings = audit(
+        [a_share("exp_one"), a_share("exp_two", txn="A-DIFFERENT-PAYMENT")], as_of=TODAY
+    )
+
+    assert kinds(findings) == [Suspicion.REPEATED_AMOUNT]
 
 
 # --- the history is history --------------------------------------------- #

@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 from enum import StrEnum
 
-from .schema import ExpenseRecord
+from .schema import ExpenseRecord, is_a_share
 
 # Two halves of one expense are rarely filed more than a month apart: the bill
 # is photographed when the goods arrive and the transfer when someone pays. Past
@@ -108,6 +108,8 @@ def _the_same_purchase_twice(rows: Sequence[ExpenseRecord]) -> list[Finding]:
     for (amount, _, when), group in by_purchase.items():
         if len(group) < 2:
             continue
+        if _shares_of_one_payment(group):
+            continue
         findings.append(
             Finding(
                 Suspicion.REPEATED_AMOUNT,
@@ -118,6 +120,21 @@ def _the_same_purchase_twice(rows: Sequence[ExpenseRecord]) -> list[Finding]:
             )
         )
     return findings
+
+
+def _shares_of_one_payment(group: Sequence[ExpenseRecord]) -> bool:
+    """Parts of one divided payment, which are not copies of each other.
+
+    An even split -- half the wages to the cook, half to the builder -- gives
+    two rows with the same amount, payee and day, which is also what filing
+    one receipt twice gives. The rows say which they are, so this reads what
+    they say. Both conditions are required: the comment alone could be carried
+    by a copied row, and the transaction id alone is shared by a true
+    duplicate too.
+    """
+    return all(is_a_share(row.comment) for row in group) and (
+        len({row.transfer_txn_id for row in group}) == 1 and bool(group[0].transfer_txn_id)
+    )
 
 
 def _ours(row: ExpenseRecord) -> bool:
