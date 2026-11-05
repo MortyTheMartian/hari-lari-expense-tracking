@@ -32,6 +32,7 @@ from .store import (
     MessageLog,
     MessageRecord,
     latest_open_questions,
+    question_asked_as,
 )
 from .telegram import supports_permalinks
 
@@ -389,10 +390,7 @@ class SheetsWorkbook:
         return latest_open_questions(self._read_log(), since)
 
     def _question_asked_as(self, chat_id: int, question_message_id: int) -> MessageRecord | None:
-        for record in reversed(self._read_log()):
-            if record.chat_id == chat_id and record.question_message_id == question_message_id:
-                return record
-        return None
+        return question_asked_as(self._read_log(), chat_id, question_message_id)
 
 
 class SheetsExpenseStore:

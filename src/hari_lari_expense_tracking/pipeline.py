@@ -6,6 +6,7 @@ the common case of ordinary group chatter never reaches the classifier, and a
 message Telegram delivers twice never reaches it either.
 """
 
+import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -273,8 +274,25 @@ class ExpensePipeline:
         self._recipients = recipients or RecipientBook.from_csv(settings.recipient_aliases_file)
         self._interpret = interpreter
         self._last_interpretation: Interpretation | None = None
+        self._one_at_a_time = asyncio.Lock()
 
     async def handle(self, update: Update) -> Outcome:
+        """One message at a time, because every decision reads the books first.
+
+        Polling delivers updates in order, but the webhook does not: Cloud Run
+        hands Telegram's deliveries to the same process at once, and a batch of
+        photos arrives inside a few seconds. Each one decides what to file by
+        reading the rows and the open questions, so two running together both
+        read the state before either writes it, and both conclude they are the
+        first: two rows for one expense, or the same question asked twice. The
+        traffic is a few photos a day, so there is nothing to gain by letting
+        them overlap. Deployment must also hold `--max-instances=1`, as a lock
+        reaches no further than its own process.
+        """
+        async with self._one_at_a_time:
+            return await self._handle(update)
+
+    async def _handle(self, update: Update) -> Outcome:
         message = update.effective_message
         if message is None:
             return Outcome(Action.IGNORED, "update carries no message")
@@ -571,6 +589,9 @@ class ExpensePipeline:
         if not message.body:
             return None
         questions = await self._open_questions()
+        stale = await self._already_settled(message, questions)
+        if stale is not None:
+            return stale
         if not questions:
             return await self._nothing_waiting(message)
 
@@ -582,10 +603,14 @@ class ExpensePipeline:
         # said and a redelivered message cannot apply the same answer twice.
         # The reading is charged to this record, where the cost of answering
         # belongs: the expense itself was already paid for when it was read.
+        # The question's own id goes on the record, not just into the wording,
+        # so which answer settled which receipt can be read back rather than
+        # parsed out of a sentence.
         await self._remember(
             message,
             Action.ANSWERED,
             f"answers the question about message {asked.message_id}",
+            question_message_id=asked.question_message_id,
             usage=self._last_interpretation.usage if self._last_interpretation else None,
         )
 
@@ -664,15 +689,7 @@ class ExpensePipeline:
         that any person would have understood.
         """
         self._last_interpretation = None
-        replied_to = message.reply_to_message
-        hinted = next(
-            (
-                question
-                for question in questions
-                if replied_to is not None and question.question_message_id == replied_to.message_id
-            ),
-            None,
-        )
+        hinted = await self._question_replied_to(message, questions)
         reply = parse_reply(message.body)
         settled = _plainly(reply)
 
@@ -730,6 +747,58 @@ class ExpensePipeline:
         interpretation = await self._interpret([_describe(q) for q in questions], said)
         self._last_interpretation = interpretation
         return interpretation.understanding
+
+    async def _asked_as(self, message: Message) -> MessageRecord | None:
+        """The receipt a reply gesture points at, found by the question's id.
+
+        Looked up against every question ever asked rather than against the
+        ones still open, because the same receipt is asked about more than
+        once. An unusable answer gets the question put again, which supersedes
+        the bubble the person is still looking at, and the log keeps only the
+        newest word on each receipt. Matching on what is open would lose the
+        one thing we know for certain about where an answer belongs.
+        """
+        replied_to = message.reply_to_message
+        if replied_to is None:
+            return None
+        try:
+            return await self._log.question_asked_as(message.chat.id, replied_to.message_id)
+        except Exception:
+            log.exception("could not look up the question asked as %s", replied_to.message_id)
+            return None
+
+    async def _question_replied_to(
+        self, message: Message, questions: list[MessageRecord]
+    ) -> MessageRecord | None:
+        """The open question a reply points at, by way of the receipt it named."""
+        asked = await self._asked_as(message)
+        if asked is None:
+            return None
+        return next((question for question in questions if question.key == asked.key), None)
+
+    async def _already_settled(
+        self, message: Message, questions: list[MessageRecord]
+    ) -> Outcome | None:
+        """An answer to a question that has since been answered by someone else.
+
+        Two people reach for the same question, or one answer closes a whole
+        batch while another is still being typed. Saying what became of it is
+        the only way to tell that apart from an answer that went nowhere.
+        """
+        asked = await self._asked_as(message)
+        if asked is None or any(question.key == asked.key for question in questions):
+            return None
+        await self._say_in_group(
+            message,
+            "That question has already been settled, so I have left things as they are. "
+            "If it was settled wrongly, say what the expense should be and I will look again.",
+        )
+        return await self._remember(
+            message,
+            Action.IGNORED,
+            f"the question about message {asked.message_id} was settled before this answer",
+            question_message_id=asked.question_message_id,
+        )
 
     async def _nothing_waiting(self, message: Message) -> Outcome | None:
         """Someone answering when there is nothing left to answer.
@@ -816,16 +885,28 @@ class ExpensePipeline:
     async def _ask_again(
         self, message: Message, asked: MessageRecord, result: ClassificationResult
     ) -> Outcome:
-        """Put the photo back in front of the group, saying what is missing."""
+        """Put the photo back in front of the group, saying what is missing.
+
+        The reading kept on the record is the one the question was first raised
+        on, not the re-reading that rejected the answer. A re-reading that
+        objects has no expense in it, and storing that would leave the receipt
+        with nothing left to correct: the next answer, however good, would be
+        told to send the photo again. Only the objection's wording and what it
+        cost come from the re-reading.
+        """
+        objection = result.classification.note
         question_message_id = await self._say_in_group(
             message,
-            f"That still does not settle it: {result.classification.note} "
+            f"That still does not settle it: {objection} "
             "Reply with the total in IDR, or 'no' if it is not an expense.",
         )
+        kept = _stored_verdict(asked)
+        if kept is not None and kept.expense is not None:
+            result = ClassificationResult(kept, result.usage)
         return await self._remember(
             _message_from(asked),
             Action.ASKED_HUMAN,
-            result.classification.note,
+            objection,
             asked.photo_path,
             result=result,
             question_message_id=question_message_id,

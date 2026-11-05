@@ -376,6 +376,101 @@ async def test_a_sentence_about_two_rows_merges_without_re_reading_the_photo(
     assert not any("needs a person" in text for text in said), "and was not asked again"
 
 
+async def test_a_reply_to_a_superseded_question_still_finds_its_receipt(telegram, settings, stores):
+    """An unusable answer gets the question put again, as a new message.
+
+    The person is still looking at the first bubble and replies to that one,
+    while a second question is open about something else. Matching the reply
+    against the questions currently open misses it, because the log keeps only
+    the newest word on each receipt and that word names the new bubble. With
+    one question waiting it would land anyway; with two, the one thing that
+    says where it belongs is the id of the bubble it replied to.
+    """
+    corrects = Understanding(
+        is_an_answer=True,
+        answers_message_id=2,
+        intent=Intent.CORRECTS_THE_READING,
+        amount_idr=None,
+        confidence=0.9,
+        note="A correction to what the photo says.",
+    )
+    gives_up = Understanding(
+        is_an_answer=True,
+        answers_message_id=None,
+        intent=Intent.UNCLEAR,
+        amount_idr=None,
+        confidence=0.2,
+        note="",
+    )
+    pipeline = await asked_whether_two_are_one(
+        telegram, settings, stores, FakeInterpreter(readings=[corrects, gives_up])
+    )
+    first_bubble = telegram.last_question_id
+
+    pipeline._classify = FakeClassifier(
+        make_result(
+            kind=MessageKind.INCONCLUSIVE,
+            document_type=DocumentType.BILL,
+            note="A seller's invoice marked Lunas; the total is faint.",
+            expense=make_expense(amount=0.0, recipient="UNKNOWN", transfer_txn_id=None),
+            confidence=0.4,
+        )
+    )
+    second = await send(pipeline, message_id=3, with_photo=True)
+    assert second.action is Action.ASKED_HUMAN, "two questions are now waiting"
+
+    # A correction the re-reading rejects, which puts the first question again
+    # under a new bubble while the person is still looking at the old one.
+    pipeline._classify = FakeClassifier(
+        make_result(
+            kind=MessageKind.INCONCLUSIVE, expense=None, note="That does not fit the photo."
+        )
+    )
+    await send(pipeline, message_id=4, text="that one was the knife", reply_to=first_bubble)
+    assert telegram.last_question_id != first_bubble, "the first question was put again"
+
+    outcome = await send(pipeline, message_id=5, text="ok", reply_to=first_bubble)
+
+    assert outcome.action is Action.ENRICHED_EXPENSE, "the old bubble still points at its receipt"
+    assert any(row["amount_k_idr"] == 534 for row in rows(settings)), "the pair it was about"
+
+
+async def test_an_answer_to_a_settled_question_is_told_what_happened(telegram, settings, stores):
+    """Two people reach for the same question, or a batch closes mid-typing.
+
+    Acting on the second answer would file against a receipt that is already
+    accounted for, and dropping it silently looks exactly like acting on it.
+    """
+    pipeline = await asked_whether_two_are_one(telegram, settings, stores)
+    bubble = telegram.last_question_id
+    await send(pipeline, message_id=3, text="ok", reply_to=bubble)
+    merged_into_one(settings)
+
+    outcome = await send(pipeline, message_id=4, text="yes same expense", reply_to=bubble)
+
+    assert outcome.action is Action.IGNORED
+    merged_into_one(settings), "and nothing was filed a second time"
+    assert "already been settled" in telegram.texts_to(GROUP_CHAT_ID)[-1]
+
+
+async def test_which_answer_settled_which_question_is_on_the_record(telegram, settings, stores):
+    """Readable back as a field, not parsed out of a sentence.
+
+    With several questions open at once, the audit trail from a row to the
+    answer that decided it is the only way to check the right one was used.
+    """
+    pipeline = await asked_whether_two_are_one(telegram, settings, stores)
+    bubble = telegram.last_question_id
+
+    await send(pipeline, message_id=3, text="ok", reply_to=bubble)
+
+    messages, _ = stores
+    answered = [record for record in messages._records() if record.action is Action.ANSWERED]
+    [record] = answered
+    assert record.message_id == 3, "the answer's own id"
+    assert record.question_message_id == bubble, "and the question it answered"
+
+
 async def test_a_captioned_photo_is_a_document_even_while_a_question_is_open(
     telegram, settings, stores
 ):

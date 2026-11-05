@@ -18,8 +18,9 @@ existing row instead of creating a competing one.
 2. We reject anything whose secret-token header does not match, then record the Telegram
    `message_id` in the message log. **A `message_id` we have already seen stops here**,
    which makes Telegram's webhook retries harmless.
-3. Messages without a photo stop here too, unless they start with `/expense`. Ordinary
-   chatter therefore costs nothing.
+3. A message without a photo is read as a possible answer to a question that is waiting.
+   Ordinary chatter costs nothing beyond that reading, and a message *with* a photo is
+   never an answer: a photograph is a new document whatever its caption says.
 4. The photo and caption go to the classifier, which answers in a strict JSON schema:
    is this an expense, is it a bill or a transfer receipt, and what are the fields.
 5. We look for an existing expense this document belongs to. A transfer receipt matches on
@@ -29,6 +30,23 @@ existing row instead of creating a competing one.
 
 Anything the classifier is unsure about, and any possible duplicate it cannot settle,
 becomes a direct message asking for a decision rather than a guess written to the sheet.
+
+Telegram's `message_id` is what holds all of this together, and three are tracked. The
+photo's own id keys the message log, makes a redelivery harmless, and is what the
+spreadsheet row links back to. The id of the bot's question is recorded with it, so a reply
+resolves to the receipt it was about — looked up against every question ever asked, not
+just the ones still open, because a question put again supersedes the bubble a person may
+still be replying to. And the answer's own id is logged with the question it settled, so
+the chain from a row to the message that decided it can be read back as a field rather
+than inferred.
+
+Messages are handled strictly one at a time. Polling delivers them in order anyway, but
+Cloud Run hands concurrent webhook deliveries to the same process, and every decision
+starts by reading the rows and the open questions. Two running together would both read
+the state before either wrote it and both conclude they were first, which is two rows for
+one expense or the same question asked twice. A batch of photos arrives within seconds, so
+this is the normal case rather than a rare race. The lock reaches only as far as its own
+process, so the service must also be deployed with `--max-instances=1`.
 
 ## Status
 

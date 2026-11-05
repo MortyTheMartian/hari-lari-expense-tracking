@@ -98,13 +98,23 @@ class FakeInterpreter:
 
     AGREEMENT = ("same expense", "belong", "that is the one")
 
-    def __init__(self, understanding: Understanding | None = None) -> None:
+    def __init__(
+        self,
+        understanding: Understanding | None = None,
+        readings: list[Understanding] | None = None,
+    ) -> None:
         self.understanding = understanding
+        # Taken in turn, for an exchange that needs the same words read
+        # differently the second time.
+        self.readings = list(readings or [])
         self.calls: list[tuple[list[OpenQuestion], str]] = []
 
     async def __call__(self, questions, said: str) -> Interpretation:
         self.calls.append((questions, said))
-        understanding = self.understanding or self._literally(questions, said)
+        if self.readings:
+            understanding = self.readings.pop(0)
+        else:
+            understanding = self.understanding or self._literally(questions, said)
         return Interpretation(understanding, make_usage())
 
     def _literally(self, questions, said: str) -> Understanding:

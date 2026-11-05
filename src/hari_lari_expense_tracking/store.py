@@ -130,6 +130,27 @@ def latest_open_questions(records: Iterable[MessageRecord], since: datetime) -> 
     return [record for record in newest.values() if is_recent_question(record, since)]
 
 
+def question_asked_as(
+    records: Iterable[MessageRecord], chat_id: int, question_message_id: int
+) -> MessageRecord | None:
+    """The receipt a question was about, found from the question's own id.
+
+    Latest first: a question re-asked after an unusable answer leaves more
+    than one record pointing at the same receipt, and the newest is the one
+    carrying the current reading. Only records that asked something count,
+    because an answer records the bubble it replied to as well, and that
+    record is about the answer rather than about the receipt.
+    """
+    for record in reversed(list(records)):
+        if (
+            record.chat_id == chat_id
+            and record.question_message_id == question_message_id
+            and record.action is Action.ASKED_HUMAN
+        ):
+            return record
+    return None
+
+
 class JsonlMessageLog:
     """Append-only log on disk, with the seen keys held in memory.
 
@@ -174,16 +195,7 @@ class JsonlMessageLog:
     async def question_asked_as(
         self, chat_id: int, question_message_id: int
     ) -> MessageRecord | None:
-        """The receipt a question was about, found from the question itself.
-
-        Latest first: a question re-asked after an unusable answer leaves more
-        than one record pointing at the same receipt, and the newest is the one
-        carrying the current reading.
-        """
-        for record in reversed(self._records()):
-            if record.chat_id == chat_id and record.question_message_id == question_message_id:
-                return record
-        return None
+        return question_asked_as(self._records(), chat_id, question_message_id)
 
     def _records(self) -> list[MessageRecord]:
         if not self._path.exists():
