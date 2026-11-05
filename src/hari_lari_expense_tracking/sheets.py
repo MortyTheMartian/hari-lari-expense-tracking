@@ -81,14 +81,6 @@ MESSAGE_LOG_COLUMNS = [
     "expense_id",
     "question_message_id",
     "message_url",
-    # Where the photo was put, which is how a question asked an hour ago can
-    # still be acted on. Left out of this list at first, so the spreadsheet
-    # remembered that a message had a photo but not where it went, and every
-    # answer that needed a second look at the document got none: a split could
-    # not be read at all, and a correction quietly fell back to the figure as
-    # typed. The tests never saw it because they log to a file, which keeps
-    # whatever it is given.
-    "photo_path",
     "model",
     "input_tokens",
     "cached_input_tokens",
@@ -96,6 +88,16 @@ MESSAGE_LOG_COLUMNS = [
     "reasoning_tokens",
     "cost_usd",
     "classification",
+    # Where the photo was put, which is how a question asked an hour ago can
+    # still be acted on. Left off this list at first, so the spreadsheet
+    # remembered that a message had a photo but not where it went, and every
+    # answer needing a second look at the document got none: a split could not
+    # be read at all, and a correction fell back to the figure as typed.
+    #
+    # On the end rather than beside `message_url` where it belongs, because
+    # only columns added on the end can be added to a log that already has
+    # rows in it. Order here is cosmetic; a reordering is not.
+    "photo_path",
 ]
 
 _MESSAGE_ID_COLUMN = MESSAGE_LOG_COLUMNS.index("message_id") + 1
