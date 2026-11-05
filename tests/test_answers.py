@@ -287,6 +287,44 @@ async def test_a_sentence_reclassifies_the_whole_expense(telegram, settings, sto
     assert "kitchen knife" in corrected["comment"], "the correction shows in the sheet"
 
 
+async def test_ok_to_a_merge_question_merges_rather_than_filing_a_row(telegram, settings, stores):
+    """A till receipt and the transfer paying it back, eight days apart.
+
+    The amounts agree to the rupiah, so the bot asks instead of guessing, and
+    "ok" has to mean the merge it proposed. Creating a row instead is the very
+    double count the question was raised to prevent.
+    """
+    pipeline = build(telegram, settings, stores, FakeClassifier(make_result()))
+    pipeline._classify = FakeClassifier(
+        make_result(
+            document_type=DocumentType.BILL,
+            expense=make_expense(
+                amount=533_775, recipient="Unknown", document_date=None, transfer_txn_id=None
+            ),
+        )
+    )
+    await send(pipeline, message_id=1, with_photo=True)
+    assert len(rows(settings)) == 1, "the bill, filed under the day it arrived"
+
+    pipeline._classify = FakeClassifier(
+        make_result(
+            document_type=DocumentType.TRANSFER_RECEIPT,
+            expense=make_expense(
+                amount=533_775, recipient="RECIPIENT THREE AAAAA", document_date="2026-10-28"
+            ),
+        )
+    )
+    asked = await send(pipeline, message_id=2, with_photo=True)
+    assert asked.action is Action.ASKED_HUMAN, "not quietly filed a second time"
+
+    outcome = await send(pipeline, message_id=3, text="ok", reply_to=telegram.last_question_id)
+
+    assert outcome.action is Action.ENRICHED_EXPENSE
+    [one] = rows(settings)
+    assert one["amount_k_idr"] == 534, "one expense, not two"
+    assert one["bill_photo_url"] and one["transfer_photo_url"], "with both halves on it"
+
+
 async def test_a_sentence_falls_back_to_its_figure_when_the_photo_is_gone(
     telegram, settings, stores
 ):

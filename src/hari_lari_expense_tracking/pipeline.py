@@ -312,15 +312,23 @@ class ExpensePipeline:
         result: ClassificationResult,
         photo_path: str | None,
         comment: str = "",
+        confirmed: bool = False,
     ) -> Outcome:
-        """Create a row, complete one, recognise one we have, or ask."""
+        """Create a row, complete one, recognise one we have, or ask.
+
+        `confirmed` means a person has already answered the question this would
+        raise, so raising it again would only ask the same thing twice. What
+        they agreed to is whatever was proposed, and matching is deterministic,
+        so running it again recovers the proposal rather than it having to be
+        carried around in the message log.
+        """
         incoming = result.classification.expense
         assert incoming is not None  # guaranteed by the Classification validator
         document_type = result.classification.document_type
         url = telegram_message_url(message.chat.id, message.message_id)
 
         existing = await self._expenses.load_expenses()
-        match = find_match(incoming, document_type, existing, self._recipients)
+        match = find_match(incoming, document_type, existing, self._recipients, message.received_on)
 
         if match.kind is MatchKind.DUPLICATE:
             return await self._remember(
@@ -333,7 +341,11 @@ class ExpensePipeline:
                 message_url=url,
             )
 
-        if match.kind is MatchKind.NEW and document_type is DocumentType.TRANSFER_RECEIPT:
+        if (
+            match.kind is MatchKind.NEW
+            and document_type is DocumentType.TRANSFER_RECEIPT
+            and not confirmed
+        ):
             # A transfer cannot be ruled unrelated while a bill nobody could
             # read is still waiting, because that bill is the likeliest thing
             # it paid for. Filing it anyway counts the reimbursement twice.
@@ -351,7 +363,7 @@ class ExpensePipeline:
                     message_url=url,
                 )
 
-        if match.kind is MatchKind.ASK:
+        if match.kind is MatchKind.ASK and not confirmed:
             return await self._ask_human(
                 message, result, photo_path, match.reason, match=match, message_url=url
             )
@@ -371,8 +383,12 @@ class ExpensePipeline:
                 message_url=url,
             )
 
-        if match.kind is MatchKind.ENRICH and match.expense is not None:
-            merged = merge_evidence(match.expense, incoming, document_type, url, self._recipients)
+        # A question that named one expense to merge with becomes that merge
+        # once someone says yes, which is what "ok" to it has to mean: filing a
+        # second row instead is the double count the question was raised about.
+        merging = match.expense if match.kind in (MatchKind.ENRICH, MatchKind.ASK) else None
+        if merging is not None:
+            merged = merge_evidence(merging, incoming, document_type, url, self._recipients)
             await self._expenses.update_expense(merged)
             return await self._remember(
                 message,
@@ -562,15 +578,21 @@ class ExpensePipeline:
         # reading the spreadsheet rather than only to anyone reading the log.
         comment = f"{message.sender_label}: {reply.said}"
 
-        if reply.answer in (Answer.CONFIRM, Answer.ALONE):
-            # The person has looked at it and said file it, so matching is not
-            # asked again: it would only raise the same doubt a second time.
+        if reply.answer is Answer.ALONE:
+            # Said to settle a transfer that may have been reimbursing a bill:
+            # it is its own expense, so it must not merge into anything.
             outcome = await self._create_regardless(
                 receipt, corrected, asked.photo_path, comment=comment
             )
         else:
+            # "ok" means do what was proposed, which may be a merge rather than
+            # a new row, so matching runs and the same doubt is not raised again.
             outcome = await self._file_expense(
-                receipt, corrected, asked.photo_path, comment=comment
+                receipt,
+                corrected,
+                asked.photo_path,
+                comment=comment,
+                confirmed=reply.answer is Answer.CONFIRM,
             )
 
         settled = await self._reconsider_open_questions(receipt)

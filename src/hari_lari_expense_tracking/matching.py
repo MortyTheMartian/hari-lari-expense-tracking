@@ -31,6 +31,13 @@ DATE_WINDOW = timedelta(days=7)
 # happen within a day or two, while a supplier's invoice may be paid later.
 REIMBURSEMENT_WINDOW = timedelta(days=3)
 
+# How far apart an exact amount is still worth following up. A nota is written
+# when the plants are delivered and settled when someone gets round to paying,
+# and in between it sits in a pile: a gardener's bill for 830,000 was paid 23
+# days later. Beyond a month, the same round figure twice is likelier to be two
+# purchases than one, and a question about it is noise.
+SETTLEMENT_REACH = timedelta(days=30)
+
 # A bill total and the transfer that settles it can differ by rounding or a
 # small fee. Close but unequal is a question, never an automatic match.
 TOLERANCE_K_IDR = 2
@@ -113,9 +120,15 @@ def find_match(
     document_type: DocumentType,
     existing: Sequence[ExpenseRecord],
     recipients: RecipientBook,
+    received_on: date | None = None,
 ) -> Match:
     incoming_k = _amount_k(incoming)
-    incoming_date = incoming.parsed_date
+
+    # A handwritten nota often gives no day, and the day it was photographed is
+    # the one thing we do know about it. Without that it has no date at all and
+    # so cannot be ruled out of anything, which would let an undated bill merge
+    # silently with a transfer of the same amount from any month.
+    incoming_date = incoming.parsed_date or received_on
 
     # The transaction id on a transfer receipt identifies the payment itself, so
     # it settles the question outright. This is the case the spreadsheet's
@@ -177,6 +190,10 @@ def find_match(
     else:
         decision = None
 
+    if decision is None:
+        decision = _the_other_half_further_off(
+            incoming_k, incoming_date, document_type, existing, nearby
+        )
     if decision is not None:
         return decision
 
@@ -323,6 +340,73 @@ def _match_transfer(equal: list[ExpenseRecord], agreeing: set[str]) -> Match | N
             candidates=settled,
         )
     return None
+
+
+def _lacks_the_other_half(candidate: ExpenseRecord, document_type: DocumentType) -> bool:
+    """Whether this row is waiting for exactly the document now in hand."""
+    if document_type is DocumentType.TRANSFER_RECEIPT:
+        return candidate.has_bill and not candidate.has_transfer
+    return candidate.has_transfer and not candidate.has_bill
+
+
+def _the_other_half_further_off(
+    incoming_k: int,
+    incoming_date: date | None,
+    document_type: DocumentType,
+    existing: Sequence[ExpenseRecord],
+    nearby: Sequence[ExpenseRecord],
+) -> Match | None:
+    """The missing half of an expense, too far off in time to merge on its own.
+
+    A bill and the transfer settling it agree to the rupiah, and that is strong
+    on its own: two unrelated expenses both landing on 533,775 is a coincidence
+    worth a second look. Their dates often do not agree at all. A nota carries
+    the day the goods were bought, not the day the money moved, and a
+    handwritten one may give no day whatever, so it has to be filed under the
+    day it was photographed, which is a date the document never claimed.
+
+    Rejecting those on the date filed both halves as expenses of their own, and
+    533,775 and 830,000 each went into the books twice. So an exact amount is
+    followed up however far apart the dates are, and the gap decides who settles
+    it: close together it merges by itself, further off a person is asked.
+    """
+    if document_type not in (DocumentType.TRANSFER_RECEIPT, DocumentType.BILL):
+        return None
+
+    already_weighed = {candidate.expense_id for candidate in nearby}
+    waiting = [
+        candidate
+        for candidate in existing
+        if candidate.expense_id not in already_weighed
+        and candidate.amount_k_idr == incoming_k
+        and _lacks_the_other_half(candidate, document_type)
+        and _within_window(candidate.expense_date, incoming_date, SETTLEMENT_REACH)
+    ]
+    if not waiting:
+        return None
+
+    missing = "transfer" if document_type is DocumentType.TRANSFER_RECEIPT else "bill"
+    if len(waiting) > 1:
+        return Match(
+            MatchKind.ASK,
+            f"{len(waiting)} expenses are for exactly this amount and still have no "
+            f"{missing}, but none of them is dated near this one",
+            candidates=waiting,
+        )
+
+    one = waiting[0]
+    return Match(
+        MatchKind.ASK,
+        f"{one.expense_id} is for exactly this amount and still has no {missing}, but it "
+        f"is dated {_written(one.expense_date)} and this one {_written(incoming_date)}, "
+        "so whether they are two halves of one expense or two expenses needs a person",
+        expense=one,
+        candidates=waiting,
+    )
+
+
+def _written(when: date | None) -> str:
+    return when.strftime("%-d %B") if when else "no date anyone could read"
 
 
 def _match_bill(equal: list[ExpenseRecord], agreeing: set[str]) -> Match | None:

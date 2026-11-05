@@ -203,6 +203,10 @@ Everything else is a **question**, and that is the point rather than a shortcomi
 - The same bill again, which cannot be told from two identical purchases on one day — and
   construction materials do get bought twice in a day.
 - An amount within 2 k IDR of an expense on file but not equal to it.
+- A transfer that exactly equals an unpaid bill, but is dated weeks away from it. Close
+  together the two merge by themselves; further off, whether they are two halves of one
+  expense or two expenses is not something to decide alone. Answering "ok" to that
+  question performs the merge, rather than filing the row the question was asked about.
 - A document in a currency the sheet does not total.
 - A transfer that is the total of two different possible sets of unpaid bills.
 

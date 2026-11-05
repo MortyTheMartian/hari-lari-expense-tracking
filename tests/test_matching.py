@@ -56,8 +56,8 @@ def record(
     )
 
 
-def match(incoming, document_type, existing, recipients):
-    return find_match(incoming, document_type, existing, recipients)
+def match(incoming, document_type, existing, recipients, received_on=None):
+    return find_match(incoming, document_type, existing, recipients, received_on)
 
 
 # --- the transaction id is decisive ------------------------------------- #
@@ -248,8 +248,14 @@ def test_a_transfer_to_a_different_party_settles_the_bill_it_matches(recipients)
     assert "reimbursement" in result.reason
 
 
-def test_a_transfer_long_after_an_unrelated_bill_of_the_same_size_is_separate(recipients):
-    """Matching on amount alone is weaker, so it gets a tighter window."""
+def test_a_transfer_a_week_after_a_bill_of_the_same_size_is_a_question(recipients):
+    """What happened to 533,775 on 5 November 2026.
+
+    A till receipt with no legible date, filed under the day it was
+    photographed, and the transfer reimbursing it dated eight days earlier.
+    Read as unrelated, both halves went into the books, counting the expense
+    twice. The amounts agree to the rupiah, so this is a question.
+    """
     existing = [
         record(
             vendor="TRIGUNA BUAH",
@@ -271,7 +277,65 @@ def test_a_transfer_long_after_an_unrelated_bill_of_the_same_size_is_separate(re
         recipients,
     )
 
+    assert result.kind is MatchKind.ASK
+    assert result.expense is not None, "and it names the one to merge with on a yes"
+    assert "4 November" in result.reason and "12 November" in result.reason, "both dates"
+
+
+def test_a_transfer_months_after_a_bill_of_the_same_size_is_separate(recipients):
+    """Past a month the same round figure is two purchases, not one expense."""
+    existing = [
+        record(
+            vendor="TRIGUNA BUAH",
+            amount_k_idr=269,
+            expense_date=date(2026, 8, 4),
+            bill_sent=True,
+        )
+    ]
+
+    result = match(
+        make_expense(
+            recipient="NI WAYAN EXAMPLE",
+            document_date="2026-11-12",
+            amount=269_000.0,
+            transfer_txn_id="TRX-1",
+        ),
+        DocumentType.TRANSFER_RECEIPT,
+        existing,
+        recipients,
+    )
+
     assert result.kind is MatchKind.NEW
+
+
+def test_a_bill_arriving_weeks_after_its_transfer_is_a_question(recipients):
+    """What happened to 830,000: a gardener's nota giving only "Oktober 2026",
+    paid on the 29th, and the two filed as separate expenses."""
+    existing = [
+        record(
+            vendor="KETUT SAMPLER",
+            amount_k_idr=830,
+            expense_date=date(2026, 10, 29),
+            transfer_sent=True,
+        )
+    ]
+
+    result = match(
+        make_expense(
+            recipient="Kebun Lari Lari",
+            document_date=None,
+            amount=830_000.0,
+            transfer_txn_id=None,
+        ),
+        DocumentType.BILL,
+        existing,
+        recipients,
+        received_on=date(2026, 11, 5),
+    )
+
+    assert result.kind is MatchKind.ASK
+    assert result.expense is not None
+    assert "29 October" in result.reason and "5 November" in result.reason
 
 
 # --- the cases that need a person -------------------------------------- #

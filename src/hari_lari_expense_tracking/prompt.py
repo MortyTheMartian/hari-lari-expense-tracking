@@ -149,6 +149,14 @@ Use the date the document itself carries: the transaction date on a receipt, the
 date on a bill. If no date is legible, return null rather than today's date. A date far
 in the future is a misreading.
 
+A handwritten nota often gives only a month: "Oktober 2026", with no day anywhere on it.
+Return null for those too. Never settle on a day the document does not give, not the
+first of the month, not a digit borrowed from the nota number or from a quantity, and
+not a guess from how the writing looks. A day that is not written down is not a near
+miss, it is a wrong date: it is what tells us whether the transfer we are holding paid
+this bill, and a day invented here puts the two weeks apart and has the expense counted
+twice. Say in `note` that the document gives only the month.
+
 ## Recipient
 
 `recipient` is whoever was paid. On a transfer receipt the labels matter: "Penerima",
