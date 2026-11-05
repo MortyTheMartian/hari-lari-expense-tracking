@@ -19,6 +19,7 @@ from .config import Settings
 from .expenses import build_expense, merge_evidence, settle_with_transfer
 from .matching import Match, MatchKind, find_match
 from .pricing import Usage
+from .prompt import correction_caption
 from .recipients import RecipientBook
 from .replies import Answer, Reply, parse_reply, what_went_wrong
 from .schema import (
@@ -87,9 +88,13 @@ def _stored_verdict(asked: MessageRecord) -> Classification | None:
 
 
 def _apply(verdict: Classification, reply: Reply) -> Classification:
-    """A person's correction over the top of what the model read."""
+    """A person's correction over the top of what the model read.
+
+    All this can take from a sentence is the figure, so it is the fallback for
+    when the photo cannot go back to the model, not the usual path.
+    """
     expense = verdict.expense
-    if reply.answer is Answer.AMOUNT and expense is not None:
+    if reply.amount_idr is not None and expense is not None:
         # The currency goes with the amount: a total typed into the group is
         # rupiah, whatever the model thought it was looking at.
         expense = expense.model_copy(
@@ -116,12 +121,15 @@ def _question_answered(
     batch. So a figure is taken to that bill even when it was typed under the
     transfer, which is what previously turned a 980 k transfer into a 260 k one.
     """
-    if reply.answer is Answer.AMOUNT:
-        bills = [question for question in questions if question.is_about_a_bill]
+    if reply.amount_idr is not None or reply.candidates:
         if hinted is not None and hinted.is_about_a_bill:
             return hinted
+        bills = [question for question in questions if question.is_about_a_bill]
         if len(bills) == 1:
             return bills[0]
+        if hinted is not None and not bills:
+            # Nothing but transfers are open, so the figure is this one's own.
+            return hinted
         return None
 
     if hinted is not None:
@@ -303,6 +311,7 @@ class ExpensePipeline:
         message: Message,
         result: ClassificationResult,
         photo_path: str | None,
+        comment: str = "",
     ) -> Outcome:
         """Create a row, complete one, recognise one we have, or ask."""
         incoming = result.classification.expense
@@ -381,6 +390,7 @@ class ExpensePipeline:
             self._recipients,
             message_url=url,
             received_on=message.received_on,
+            comment=comment,
         )
         await self._expenses.append_expense(created)
         return await self._remember(
@@ -492,11 +502,14 @@ class ExpensePipeline:
         )
         reply = parse_reply(message.body)
 
+        if hinted is None and reply.amount_idr is None:
+            # Nobody used the reply gesture, so only a figure is unmistakable.
+            # "ok", "ya" and "no" are among the commonest words in any group
+            # chat, and the bot must not take over a conversation it was never
+            # part of on the strength of one of them.
+            return None
+
         if not reply.is_usable:
-            # Only worth querying when it was plainly meant as an answer.
-            # Otherwise this is conversation, and the bot should stay out of it.
-            if hinted is None:
-                return None
             await self._say_in_group(message, what_went_wrong(reply))
             return await self._remember(
                 message, Action.IGNORED, f"could not use the answer {message.body!r}"
@@ -531,25 +544,105 @@ class ExpensePipeline:
                 message, Action.IGNORED, f"{message.sender_label} says this is not an expense"
             )
 
-        corrected = ClassificationResult(
-            _apply(verdict, reply), Usage(self._model_name(), 0, 0, 0, 0)
-        )
         receipt = _message_from(asked)
+        corrected = None
+        if reply.needs_reading:
+            corrected = await self._read_again(asked, reply)
+            if corrected is not None and corrected.classification.expense is None:
+                # The photo was read again with the answer beside it and the
+                # answer settled nothing, which only the model can tell. Its
+                # note says what is still missing, so that becomes the question.
+                return await self._ask_again(message, asked, corrected)
+        if corrected is None:
+            corrected = ClassificationResult(
+                _apply(verdict, reply), Usage(self._model_name(), 0, 0, 0, 0)
+            )
+
+        # On the row itself, so that a corrected figure is obvious to anyone
+        # reading the spreadsheet rather than only to anyone reading the log.
+        comment = f"{message.sender_label}: {reply.said}"
 
         if reply.answer in (Answer.CONFIRM, Answer.ALONE):
             # The person has looked at it and said file it, so matching is not
             # asked again: it would only raise the same doubt a second time.
-            outcome = await self._create_regardless(receipt, corrected, asked.photo_path)
+            outcome = await self._create_regardless(
+                receipt, corrected, asked.photo_path, comment=comment
+            )
         else:
-            outcome = await self._file_expense(receipt, corrected, asked.photo_path)
+            outcome = await self._file_expense(
+                receipt, corrected, asked.photo_path, comment=comment
+            )
 
         settled = await self._reconsider_open_questions(receipt)
         await self._say_in_group(message, _confirmation(outcome, settled))
         await self._tell_owner(_answer_notice(message, asked, outcome.detail))
         return outcome
 
+    async def _read_again(self, asked: MessageRecord, reply: Reply) -> ClassificationResult | None:
+        """Read the photo again, with what the person said beside it.
+
+        A sentence corrects more than the total. "The Restoware bill is 260k
+        for a kitchen knife" also names the shop and what was bought, and the
+        reading that prompted the question is usually wrong about both, so
+        patching in a parsed figure would leave the row saying Unknown. Giving
+        the photo back to the model with the answer gets all of it at once,
+        keeps the date and the payment reference nobody would type out, and
+        lets it object when the figure does not fit what it can see.
+
+        None when it cannot be done, which leaves the parsed figure to be
+        applied on its own rather than losing the answer.
+        """
+        if self._classify is None or not asked.photo_path:
+            return None
+        try:
+            image = Path(asked.photo_path).read_bytes()
+        except OSError:
+            log.warning("cannot re-read %s, so applying the answer as typed", asked.photo_path)
+            return None
+
+        caption = correction_caption(said=reply.said, asked=asked.summary, caption=asked.body)
+        try:
+            result = await self._classify(image, caption)
+        except Exception:
+            log.exception("re-reading the photo failed, so applying the answer as typed")
+            return None
+
+        verdict = result.classification
+        log.info(
+            "re-read with the answer: %s (%.2f), %s",
+            verdict.kind.value,
+            verdict.confidence,
+            result.usage.summary(),
+        )
+        return ClassificationResult(
+            verdict.model_copy(update={"note": f"{verdict.note} Said in the group: {reply.said}"}),
+            result.usage,
+        )
+
+    async def _ask_again(
+        self, message: Message, asked: MessageRecord, result: ClassificationResult
+    ) -> Outcome:
+        """Put the photo back in front of the group, saying what is missing."""
+        question_message_id = await self._say_in_group(
+            message,
+            f"That still does not settle it: {result.classification.note} "
+            "Reply with the total in IDR, or 'no' if it is not an expense.",
+        )
+        return await self._remember(
+            _message_from(asked),
+            Action.ASKED_HUMAN,
+            result.classification.note,
+            asked.photo_path,
+            result=result,
+            question_message_id=question_message_id,
+        )
+
     async def _create_regardless(
-        self, receipt: Message, result: ClassificationResult, photo_path: str | None
+        self,
+        receipt: Message,
+        result: ClassificationResult,
+        photo_path: str | None,
+        comment: str = "",
     ) -> Outcome:
         """File a row without asking matching again, because a person said so."""
         incoming = result.classification.expense
@@ -561,6 +654,7 @@ class ExpensePipeline:
             self._recipients,
             message_url=url,
             received_on=receipt.received_on,
+            comment=comment,
         )
         await self._expenses.append_expense(created)
         return await self._remember(

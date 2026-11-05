@@ -87,8 +87,8 @@ def test_skipping_is_understood_but_not_acted_on():
 def test_an_unreadable_answer_is_not_acted_on():
     reply = parse_reply("maybe around 260 something")
 
-    assert reply.answer is Answer.UNCLEAR
-    assert not reply.is_usable
+    assert reply.amount_idr is None, "nothing gets filed off a parse of this"
+    assert reply.needs_reading, "the photo decides whether 260 something fits it"
 
 
 def test_the_sentence_that_was_thrown_away():
@@ -102,8 +102,9 @@ def test_the_sentence_that_was_thrown_away():
         "The total of the five bills are reimbursed by the single transfer."
     )
 
-    assert reply.answer is Answer.AMOUNT
-    assert reply.amount_idr == 260_000
+    assert reply.answer is Answer.DESCRIBED, "the shop and the knife need a reading"
+    assert reply.needs_reading
+    assert reply.amount_idr == 260_000, "and the total, if that reading cannot be had"
 
 
 @pytest.mark.parametrize(
@@ -115,37 +116,47 @@ def test_the_sentence_that_was_thrown_away():
         ("I think 1,5jt", 1_500_000),
     ],
 )
-def test_an_amount_is_found_inside_a_sentence(typed, expected):
+def test_the_fallback_total_is_found_inside_a_sentence(typed, expected):
+    """Used when the photo cannot be read again, so it has to be right."""
     assert parse_reply(typed).amount_idr == expected
 
 
 @pytest.mark.parametrize(
-    ("typed", "ignored"),
+    ("typed", "expected"),
     [
-        ("the 2026 invoice is 260k", "a year"),
-        ("I paid 2 bills of 130k", "a count"),
-        ("at 12:24 we paid 260k", "a time"),
+        ("the 2026 invoice is 260k", 260_000),
+        ("I paid 2 bills of 130k", 130_000),
+        ("at 12:24 we paid 260k", 260_000),
     ],
 )
-def test_a_figure_that_is_not_money_is_passed_over(typed, ignored):
-    """A bare number under ten thousand needs a unit before it counts."""
-    reply = parse_reply(typed)
-
-    assert reply.answer is Answer.AMOUNT, ignored
-    assert reply.amount_idr in (260_000, 130_000)
+def test_a_figure_that_is_not_money_is_passed_over(typed, expected):
+    """A bare number under ten thousand needs a unit before it counts, so a
+    year, a count and a clock reading are not mistaken for totals."""
+    assert parse_reply(typed).amount_idr == expected
 
 
-def test_two_figures_in_one_sentence_are_a_question_not_a_guess():
+def test_two_figures_in_one_sentence_are_not_guessed_between():
+    """Both are offered, for the reading to settle or the group to be asked."""
     reply = parse_reply("somewhere around 260k or 270k")
 
-    assert reply.answer is Answer.UNCLEAR
     assert reply.candidates == (260_000, 270_000)
+    assert reply.amount_idr is None
     assert "260,000 IDR or 270,000 IDR" in what_went_wrong(reply)
 
 
-def test_conversation_with_no_figure_is_still_not_an_answer():
-    for chatter in ("thanks!", "who paid this?", "ok so what now"):
-        assert not parse_reply(chatter).is_usable
+@pytest.mark.parametrize("chatter", ["thanks!", "ok lah", "sudah", "?", "👍"])
+def test_a_word_or_two_is_not_worth_a_reading(chatter):
+    """Prose costs a model call, so it has to say more than this."""
+    assert not parse_reply(chatter).needs_reading
+
+
+def test_a_question_back_is_prose_with_nothing_in_it():
+    """Worth a reading only because the model can say it settles nothing,
+    which is a judgement no keyword list makes well."""
+    reply = parse_reply("who paid this one?")
+
+    assert reply.needs_reading
+    assert reply.amount_idr is None
 
 
 def test_a_refused_amount_is_explained_as_an_amount_problem():

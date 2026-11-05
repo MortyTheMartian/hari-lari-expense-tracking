@@ -209,6 +209,31 @@ Everything else is a **question**, and that is the point rather than a shortcomi
 Nothing is written while a question is open, and the question carries the figures and the
 rows already on file, so it can be answered from a phone.
 
+## Answering a question
+
+The question is asked in the group, as a reply to the photo, because that is where the
+photos are: a direct message would mean scrolling back to the group to see what it was
+about. Anyone may answer, since whoever bought the thing knows what it cost, and the
+owner is told afterwards what was said and by whom.
+
+Short answers are read here, for nothing. "ok" files what was read, "no" keeps it out of
+the books, "alone" files a transfer as its own expense, and a bare total like `260k` or
+`Rp 260.000` corrects the amount. A figure is always taken as a bill's: a transfer's total
+is machine-printed on a bank screenshot and is never the thing in doubt, so an amount typed
+under a transfer corrects the bill missing from its batch.
+
+Anything longer goes back to the model with the photo. "The Restoware bill is 260k for a
+kitchen knife" corrects the shop and what was bought as well as the total, and the reading
+that prompted the question is usually wrong about all three. Re-reading also keeps the date
+and the payment reference nobody would type out, and lets the model object: if the answer
+says 260k and the total plainly reads 2,600,000, it says so and asks again rather than
+filing either figure. A re-reading costs about $0.001.
+
+A reply to the question is always read as an answer. A message that does not use the reply
+gesture is only read as one if it contains a figure, because "ok", "ya" and "no" are among
+the commonest words in any group chat and the bot must not take over a conversation it was
+never part of.
+
 ## The sheet
 
 Rows go into `ExpensesByLineItem`, the tab that was being kept by hand, so there is one

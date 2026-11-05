@@ -28,6 +28,9 @@ _AMOUNT = re.compile(r"^([\d.,]+)\s*(k|rb|ribu|jt|juta)?$")
 SMALLEST_PLAUSIBLE_IDR = 1_000
 
 _YES = {"ok", "oke", "okay", "ya", "yes", "y", "betul", "benar", "file", "correct"}
+# Indonesian sentence particles, which carry no meaning of their own. Stripped
+# so that "ok lah" is the plain yes it is, rather than prose worth a reading.
+_PARTICLES = re.compile(r"(?i)[\s,]*\b(lah|deh|dong|sih|aja|saja|nih|ya)\b[\s,.!]*$")
 _NO = {"no", "n", "tidak", "bukan", "nope", "not an expense", "ignore"}
 _ALONE = {"alone", "sendiri", "separate", "own", "itself"}
 _SKIP = {"skip", "later", "nanti", "dunno", "?"}
@@ -35,6 +38,7 @@ _SKIP = {"skip", "later", "nanti", "dunno", "?"}
 
 class Answer(StrEnum):
     AMOUNT = "amount"
+    DESCRIBED = "described"
     CONFIRM = "confirm"
     REJECT = "reject"
     ALONE = "alone"
@@ -53,19 +57,32 @@ class Reply:
     def is_usable(self) -> bool:
         return self.answer not in (Answer.UNCLEAR, Answer.SKIP)
 
+    @property
+    def needs_reading(self) -> bool:
+        """Whether this says more than a parser can take from it.
+
+        A sentence names the shop and what was bought as well as the total,
+        and those are worth having: the reading that prompted the question is
+        usually wrong about all three. So prose goes back to the model with
+        the photo, and what is parsed here is only the fallback.
+        """
+        return self.answer is Answer.DESCRIBED
+
 
 def parse_reply(text: str) -> Reply:
     """What a person typed, as something the pipeline can act on.
 
-    People answer in sentences, not in form fields. "The Lunas/Restoware
-    expense is 260k IDR for a kitchen knife" is a complete answer and was
-    being thrown away, so an amount is looked for inside the prose once the
-    short forms have been ruled out.
+    People answer in sentences, not in form fields. A short answer is settled
+    here, for nothing: "ok" and "260k" need no help. Anything longer is marked
+    as prose for the model to read against the photo, with whatever can be
+    parsed out carried along in case that reading cannot be done.
     """
     said = (text or "").strip()
     word = said.lower().rstrip(".!")
     if not word:
         return Reply(Answer.UNCLEAR, said=said)
+    stripped = _PARTICLES.sub("", word)
+    word = stripped or word
     if word in _YES:
         return Reply(Answer.CONFIRM, said=said)
     if word in _NO:
@@ -80,12 +97,27 @@ def parse_reply(text: str) -> Reply:
         return Reply(Answer.AMOUNT, amount_idr=amount, said=said)
 
     found = find_amounts(said)
-    if len(found) == 1:
-        return Reply(Answer.AMOUNT, amount_idr=found[0], said=said)
-    if len(found) > 1:
-        # Two figures in one sentence, with nothing to say which is the total.
+    if not _says_something(said):
         return Reply(Answer.UNCLEAR, said=said, candidates=found)
-    return Reply(Answer.UNCLEAR, said=said)
+    # One figure is the fallback total; several, and only the model reading the
+    # photo can say which is the one being corrected.
+    return Reply(
+        Answer.DESCRIBED,
+        amount_idr=found[0] if len(found) == 1 else None,
+        said=said,
+        candidates=found,
+    )
+
+
+# Short enough to be a stray tap or an emoji rather than an answer. Two words
+# clears "pak 260" and "bintang 107k" while stopping "ok" sliding in here.
+_FEWEST_WORDS_WORTH_READING = 2
+
+
+def _says_something(text: str) -> bool:
+    """Whether there is enough here to be worth a model's time."""
+    words = [word for word in re.findall(r"[^\W\d_]+", text, re.UNICODE) if len(word) > 1]
+    return len(words) >= _FEWEST_WORDS_WORTH_READING
 
 
 def parse_amount(text: str) -> int | None:

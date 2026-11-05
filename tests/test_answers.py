@@ -15,7 +15,13 @@ import json
 import pytest
 
 from hari_lari_expense_tracking.pipeline import ExpensePipeline
-from hari_lari_expense_tracking.schema import Action, DocumentType, MessageKind
+from hari_lari_expense_tracking.schema import (
+    Action,
+    Category1,
+    Category2,
+    DocumentType,
+    MessageKind,
+)
 from hari_lari_expense_tracking.store import JsonlExpenseStore, JsonlMessageLog
 from hari_lari_expense_tracking.telegram import Update
 
@@ -235,9 +241,30 @@ async def test_a_total_typed_under_the_transfer_still_corrects_the_bill(telegram
     closed_cleanly(settings)
 
 
-async def test_a_sentence_answers_the_question(telegram, settings, stores):
-    """The reply that was discarded, verbatim, from the group."""
+async def test_a_sentence_reclassifies_the_whole_expense(telegram, settings, stores):
+    """The reply that was discarded, verbatim, from the group.
+
+    It names the shop and what was bought as well as the total, and the
+    reading that prompted the question had all three wrong, so the photo goes
+    back to the model with the sentence beside it rather than the figure being
+    patched into a row that still says Unknown.
+    """
     pipeline, _, transfer_question = await the_batch_of_five(telegram, settings, stores)
+    pipeline._classify = reread = FakeClassifier(
+        make_result(
+            document_type=DocumentType.BILL,
+            confidence=0.95,
+            note="Re-read with the group's answer: a Restoware till receipt.",
+            expense=make_expense(
+                amount=260_000,
+                recipient="Restoware",
+                description="kitchen knife",
+                category_1=Category1.OPERATIONS,
+                category_2=Category2.TOOLS_EQUIPMENT,
+                transfer_txn_id=None,
+            ),
+        )
+    )
 
     await send(
         pipeline,
@@ -249,7 +276,87 @@ async def test_a_sentence_answers_the_question(telegram, settings, stores):
         reply_to=transfer_question,
     )
 
+    image, caption = reread.calls[-1]
+    assert image, "the photo went back with the answer, not the answer alone"
+    assert "kitchen knife" in caption, "and the answer went with the photo"
+
+    corrected = next(row for row in closed_cleanly(settings) if row["amount_k_idr"] == 260)
+    assert corrected["vendor"] == "Restoware", "not the Unknown it was read as"
+    assert corrected["description"] == "kitchen knife"
+    assert corrected["category_2"] == Category2.TOOLS_EQUIPMENT.value, "recategorised too"
+    assert "kitchen knife" in corrected["comment"], "the correction shows in the sheet"
+
+
+async def test_a_sentence_falls_back_to_its_figure_when_the_photo_is_gone(
+    telegram, settings, stores
+):
+    """Losing the answer would be worse than filing a row short of detail."""
+    pipeline, _, transfer_question = await the_batch_of_five(telegram, settings, stores)
+    for photo in settings.photo_dir.glob("*.jpg"):
+        photo.unlink()
+
+    await send(
+        pipeline,
+        message_id=7,
+        text="The Restoware bill is 260k for a kitchen knife",
+        reply_to=transfer_question,
+    )
+
     closed_cleanly(settings)
+
+
+async def test_the_model_objecting_asks_again_rather_than_filing(telegram, settings, stores):
+    """A thousandfold slip is the one mistake worth stopping for.
+
+    Only the photo can say whether what was typed fits it, so when the
+    re-reading says it does not, the figure is not filed on its own.
+    """
+    pipeline, _, transfer_question = await the_batch_of_five(telegram, settings, stores)
+    pipeline._classify = FakeClassifier(
+        make_result(
+            kind=MessageKind.INCONCLUSIVE,
+            document_type=DocumentType.BILL,
+            expense=None,
+            note="The answer says 260k but the total reads 2,600,000.",
+        )
+    )
+
+    outcome = await send(
+        pipeline,
+        message_id=7,
+        text="The Restoware bill is 260k for a kitchen knife",
+        reply_to=transfer_question,
+    )
+
+    assert outcome.action is Action.ASKED_HUMAN
+    assert len(rows(settings)) == 4, "nothing filed on a figure the photo contradicts"
+    assert any("2,600,000" in text for text in telegram.texts_to(GROUP_CHAT_ID))
+
+
+async def test_the_cost_of_re_reading_is_recorded(telegram, settings, stores):
+    """Corrections are cheap but not free, and the budget per expense is a cent."""
+    pipeline, _, transfer_question = await the_batch_of_five(telegram, settings, stores)
+    pipeline._classify = FakeClassifier(
+        make_result(
+            document_type=DocumentType.BILL,
+            expense=make_expense(amount=260_000, recipient="Restoware", transfer_txn_id=None),
+            cost_tokens=(2100, 700),
+        )
+    )
+
+    await send(
+        pipeline,
+        message_id=7,
+        text="The Restoware bill is 260k for a kitchen knife",
+        reply_to=transfer_question,
+    )
+
+    logged = [
+        json.loads(line)
+        for line in (settings.data_dir / "log.jsonl").read_text().splitlines()
+        if line.strip()
+    ]
+    assert any(entry["output_tokens"] == 700 for entry in logged), "the re-reading was paid for"
 
 
 async def test_an_amount_typed_without_using_reply_still_answers(telegram, settings, stores):

@@ -49,6 +49,24 @@ _GUIDANCE = """\
 """
 
 
+def correction_caption(said: str, asked: str = "", caption: str = "") -> str:
+    """What to send as the caption when re-reading a photo a person has explained.
+
+    The photo goes back to the model rather than the stored reading being
+    patched, because a sentence like "the Restoware bill is 260k for a kitchen
+    knife" fixes the total, the shop and the description at once, and no amount
+    of parsing will pull the last two out reliably. Re-reading also keeps the
+    date and the payment reference, which nobody is going to type out.
+    """
+    parts = []
+    if caption:
+        parts.append(f"The sender's caption was: {caption}")
+    if asked:
+        parts.append(f"You were unsure about this photo: {asked}")
+    parts.append(f"Someone at the cafe was asked about it and answered: {said}")
+    return "\n".join(parts)
+
+
 def build_instructions(today: date | None = None) -> str:
     """The system instructions. Stable text, so OpenAI's prompt cache applies."""
     today = today or date.today()
@@ -189,5 +207,25 @@ one short sentence saying what you saw and what made you decide.
 
 The message may carry a caption written by the sender. Use it as context, but trust the
 document over the caption when they disagree, except for the category, where the sender's
-words are often the better guide to what the purchase was for.\
+words are often the better guide to what the purchase was for.
+
+## A correction from the cafe
+
+Sometimes you are shown a photo you have already read, together with what someone at the
+cafe said about it when asked. That person is holding the paper you are squinting at a
+photograph of, and they know what they bought. Where they contradict you, they are right:
+take the amount, the shop and what was bought from them, and read the document only for
+what they left out. "The Restoware bill is 260k for a kitchen knife" settles the total,
+the recipient and the description in one go, whatever you thought you could see.
+
+Still read the photo, for two reasons. It fills in the rest of the record, the date and
+the payment reference and the detail nobody would type out. And it catches a slip: if
+they say 260k and the total is plainly 2,600,000, say so in `note` and lower
+`confidence`, rather than silently filing either figure.
+
+Set `confidence` to at least 0.9 once a person has told you what the document is, because
+the doubt that put the photo in front of them has been answered. Lower it only if what
+they said does not fit the document at all, or if they answered something other than what
+was asked and the figure is still unknown. If what they said tells you nothing useful,
+return `inconclusive` and say in `note` what is still missing.\
 """
