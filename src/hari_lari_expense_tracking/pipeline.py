@@ -408,19 +408,6 @@ class ExpensePipeline:
                 result=result,
             )
 
-        # One payment covering two kinds of expense cannot be filed honestly
-        # under either, so it is asked about rather than attributed wrongly: a
-        # builder's wages under Operations leave the construction budget
-        # understated, and nobody goes looking for a row nobody doubted.
-        if verdict.covers_several and verdict.expense is not None:
-            return await self._ask_human(
-                message,
-                result,
-                photo_path,
-                "this one payment covers more than one kind of expense: "
-                f"{verdict.expense.description}",
-            )
-
         return await self._file_expense(message, result, photo_path)
 
     async def _file_expense(
@@ -455,6 +442,25 @@ class ExpensePipeline:
                 photo_path,
                 result=result,
                 expense_id=match.expense.expense_id if match.expense else None,
+                message_url=url,
+            )
+
+        # One payment covering two kinds of expense cannot be filed honestly
+        # under either, so it is asked about rather than attributed wrongly: a
+        # builder's wages under Operations leave the construction budget
+        # understated, and nobody goes looking for a row nobody doubted.
+        #
+        # Asked after the duplicate check and not before it. Asked first, a
+        # transfer already in the books was asked about again, and dividing it
+        # a second time would have added the whole 7,000,000 twice over. A
+        # payment that is sent twice is likeliest to be one that was asked
+        # about, since being asked about is what makes someone send it again.
+        if result.classification.covers_several and not confirmed:
+            return await self._ask_human(
+                message,
+                result,
+                photo_path,
+                f"this one payment covers more than one kind of expense: {incoming.description}",
                 message_url=url,
             )
 

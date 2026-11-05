@@ -275,6 +275,40 @@ async def test_a_division_files_one_row_for_each_share(telegram, settings, store
     assert filed[1]["category_1"] == Category1.CONSTRUCTION.value, "the budget it belongs to"
 
 
+async def test_the_same_payment_sent_twice_is_recognised_not_asked_about_again(
+    telegram, settings, stores
+):
+    """Forwarding the photo is how this one actually gets sent twice.
+
+    The question used to be asked before the books were consulted, so a
+    payment already divided was offered for dividing again -- and answering
+    would have put the whole 7,000,000 in twice. Being asked about is itself
+    what makes someone send a photo again, so these two meet constantly.
+    """
+    share = make_result(
+        document_type=DocumentType.TRANSFER_RECEIPT,
+        expense=make_expense(amount=1.0, recipient="DNID YUDXXXXX", document_date="2026-10-28"),
+    )
+    pipeline = build(
+        telegram,
+        settings,
+        stores,
+        FakeClassifier(a_combined_wage_transfer()),
+        splits_into(part(4_000_000, "the kitchen worker"), part(None, "the builder")),
+    )
+    await send(pipeline, message_id=1, with_photo=True)
+    pipeline._classify = reads_the_share({"the kitchen worker": share, "the builder": share})
+    await send(pipeline, message_id=2, text="4jt kitchen, rest builder")
+    assert len(rows(settings)) == 2
+
+    pipeline._classify = FakeClassifier(a_combined_wage_transfer())
+    outcome = await send(pipeline, message_id=3, with_photo=True)
+
+    assert outcome.action is Action.DUPLICATE_EXPENSE
+    assert len(rows(settings)) == 2, "the money is in the books once"
+    assert sum(row["amount_k_idr"] for row in rows(settings)) == SEVEN_MILLION / 1000
+
+
 async def test_the_shares_still_add_up_to_the_receipt(telegram, settings, stores):
     """The property worth more than any of the categories."""
     one_share = make_result(
