@@ -1,5 +1,6 @@
 # Secrets and credentials never enter the repo
-.env
+.env*
+!.env.example
 *.json
 !config/*.json
 service-account*.json
