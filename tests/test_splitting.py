@@ -180,7 +180,7 @@ def reads_the_share(classifier_by_share):
         def __init__(self) -> None:
             self.calls: list[tuple[bytes | None, str]] = []
 
-        async def __call__(self, image, caption):
+        async def __call__(self, image, caption, neighbours=""):
             self.calls.append((image, caption))
             for marker, result in classifier_by_share.items():
                 if f"IDR, for {marker}." in caption:

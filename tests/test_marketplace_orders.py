@@ -81,7 +81,7 @@ class ByMessage:
     def next(self, message_id: int) -> None:
         self._current = message_id
 
-    async def __call__(self, image, caption):
+    async def __call__(self, image, caption, neighbours=""):
         return self.readings[self._current]
 
 

@@ -104,9 +104,14 @@ class FakeClassifier:
     def __init__(self, result: ClassificationResult | None = None) -> None:
         self.result = result or make_result()
         self.calls: list[tuple[bytes | None, str]] = []
+        # Kept apart from `calls` so the caption can be asserted as the sender wrote it.
+        self.neighbours: list[str] = []
 
-    async def __call__(self, image: bytes | None, caption: str) -> ClassificationResult:
+    async def __call__(
+        self, image: bytes | None, caption: str, neighbours: str = ""
+    ) -> ClassificationResult:
         self.calls.append((image, caption))
+        self.neighbours.append(neighbours)
         return self.result
 
 

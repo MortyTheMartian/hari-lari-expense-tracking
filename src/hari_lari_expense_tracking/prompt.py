@@ -11,9 +11,12 @@ thousand; dates are day-first, so 04/11 is November; and a transfer receipt
 names both parties, so the payee is easy to confuse with the sender.
 """
 
+from collections.abc import Sequence
 from datetime import date
 
 from .categories import ALLOWED_CATEGORY_3, ALLOWED_PAIRS, Category1
+from .matching import latest_message
+from .schema import ExpenseRecord
 
 
 def _category_catalogue() -> str:
@@ -109,6 +112,61 @@ def share_caption(what: str, amount_idr: int, said: str, caption: str = "") -> s
         "`amount`, not the total printed on the document."
     )
     return "\n".join(parts)
+
+
+def _neighbour_line(row: ExpenseRecord) -> str:
+    """One waiting row on one line, a few dozen tokens."""
+    kind = "bill" if row.has_bill else "transfer receipt"
+    categories = " / ".join(
+        c.value for c in (row.category_1, row.category_2, row.category_3) if c is not None
+    )
+    description = " ".join(row.description.split())[:80]
+    parts = [
+        f"message {latest_message(row)}, {kind}",
+        f"about {row.amount_k_idr} k IDR",
+        categories,
+        f'"{description}"',
+    ]
+    if row.vendor and row.vendor != "Unknown":
+        parts.append(f"paid to {' '.join(row.vendor.split())[:40]}")
+    if row.expense_date is not None:
+        parts.append(f"dated {row.expense_date.isoformat()}")
+    return "- " + ", ".join(parts)
+
+
+def neighbour_context(neighbours: Sequence[ExpenseRecord]) -> str:
+    """What to show after the photo when others filed just before it still wait.
+
+    Two photos forwarded one after the other are almost always one expense, but
+    each is read alone, so the twins came out categorised and described
+    differently: gardening was Property Management on the transfer and a fit out
+    on the bill. Showing the model what was filed just before lets it read both
+    the same way.
+
+    This only makes the two readings agree. Whether they are one expense is
+    decided afterwards, by matching, on what was read, which is why the model is
+    told not to decide it. The neighbour's date is shown so a twin can be
+    recognised and the amount, date and reference are forbidden as sources: a
+    bill with no printed day must still come back as null, because a day taken
+    from the neighbour is the invented date the main instructions warn about.
+
+    It goes in the user message and not in the instructions, so the cached system
+    prompt is untouched, and it is empty when there is nothing to show, which
+    keeps the request identical to what is sent without neighbours.
+    """
+    if not neighbours:
+        return ""
+    return "\n".join(
+        [
+            "Photos filed just before this one are still waiting for their other half:",
+            *(_neighbour_line(row) for row in neighbours),
+            "",
+            "If this photo is plausibly the twin of one of them, give it the same category_1, "
+            "category_2, category_3 and description wording. Do not decide whether it matches. "
+            "The amount, date and transaction id come from this document only, never from "
+            "these rows.",
+        ]
+    )
 
 
 def build_instructions(today: date | None = None) -> str:

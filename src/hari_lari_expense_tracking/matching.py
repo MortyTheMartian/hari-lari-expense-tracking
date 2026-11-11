@@ -25,6 +25,7 @@ from .schema import (
     DocumentType,
     ExpenseRecord,
     ExtractedExpense,
+    is_a_share,
     is_dated_by_hand,
     is_ours,
     round_up_to_k_idr,
@@ -373,15 +374,44 @@ RECENT_MESSAGES = 20
 ADJACENT_MESSAGES = 6
 
 
-def _latest_message(row: ExpenseRecord) -> int:
+def latest_message(row: ExpenseRecord) -> int:
     return max(_message_number(row.bill_photo_url), _message_number(row.transfer_photo_url))
 
 
-def _is_recent(row: ExpenseRecord, message_number: int | None) -> bool:
-    latest = _latest_message(row)
+def _is_recent(
+    row: ExpenseRecord, message_number: int | None, within: int = RECENT_MESSAGES
+) -> bool:
+    latest = latest_message(row)
     if message_number is None or not latest or latest == message_number:
         return False
-    return abs(message_number - latest) <= RECENT_MESSAGES
+    return abs(message_number - latest) <= within
+
+
+# How many neighbours the classifier is shown. Three is a bill, its transfer and
+# one stray; more only spends tokens on rows that cannot be this photo's twin.
+NEIGHBOURS_SHOWN = 3
+
+
+def recent_neighbours(
+    existing: Sequence[ExpenseRecord], message_number: int | None
+) -> list[ExpenseRecord]:
+    """The rows from the last few messages that are still waiting for their other half.
+
+    What the classifier is shown before it reads a photo, so that the two halves
+    of one expense come out categorised and described alike. Nothing is decided
+    here: whether this photo really is the other half is `find_match`'s call, made
+    afterwards on what the classifier read. Nearest first.
+    """
+    waiting = [
+        row
+        for row in existing
+        if is_ours(row.expense_id)
+        and _is_recent(row, message_number, ADJACENT_MESSAGES)
+        and row.has_bill != row.has_transfer
+        and not is_a_share(row.comment)
+    ]
+    waiting.sort(key=lambda row: abs((message_number or 0) - latest_message(row)))
+    return waiting[:NEIGHBOURS_SHOWN]
 
 
 def _caption_names(caption: str, party: str, recipients: RecipientBook) -> bool:
@@ -460,11 +490,11 @@ def _recent_decision(
     adjacent = [
         (row, reasons)
         for row, reasons in waiting
-        if abs(message_number - _latest_message(row)) <= ADJACENT_MESSAGES
+        if abs(message_number - latest_message(row)) <= ADJACENT_MESSAGES
     ]
     if len(adjacent) == 1:
         row, reasons = adjacent[0]
-        how_far = abs(message_number - _latest_message(row))
+        how_far = abs(message_number - latest_message(row))
         found = (
             f"{row.expense_id} is for exactly this amount, still has no {missing}, and "
             f"came {how_far} message(s) before this one"
@@ -494,7 +524,7 @@ def _recent_decision(
 
     if len(related) == 1:
         row, reasons = related[0]
-        how_far = abs(message_number - _latest_message(row))
+        how_far = abs(message_number - latest_message(row))
         found = (
             f"{row.expense_id} is for exactly this amount and still has no {missing}, and "
             f"came {how_far} message(s) before this one ({', '.join(reasons)})"

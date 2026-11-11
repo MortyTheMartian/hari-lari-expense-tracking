@@ -9,10 +9,11 @@ message Telegram delivers twice never reaches it either.
 import asyncio
 import logging
 import re
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Protocol
 
 from pydantic import ValidationError
 
@@ -33,9 +34,9 @@ from .interpret import (
     OpenQuestion,
     Understanding,
 )
-from .matching import Match, MatchKind, find_early_transfer, find_match
+from .matching import Match, MatchKind, find_early_transfer, find_match, recent_neighbours
 from .pricing import Usage
-from .prompt import correction_caption, share_caption
+from .prompt import correction_caption, neighbour_context, share_caption
 from .recipients import RecipientBook
 from .replies import Answer, Reply, find_amounts, find_date, parse_reply, what_went_wrong
 from .schema import (
@@ -301,7 +302,13 @@ _TALKS_ABOUT_A_RECEIPT = re.compile(
     r"\b(bill|nota|transfer|receipt|duplicate|previous|belongs?|same)\b", re.IGNORECASE
 )
 
-Classifier = Callable[[bytes | None, str], Awaitable[ClassificationResult]]
+
+class Classifier(Protocol):
+    """Reads one photo. `neighbours` is only passed when there is something to say."""
+
+    def __call__(
+        self, image: bytes | None, caption: str, neighbours: str = ""
+    ) -> Awaitable[ClassificationResult]: ...
 
 
 @dataclass(frozen=True)
@@ -415,7 +422,17 @@ class ExpensePipeline:
                 photo_path=photo_path,
             )
 
-        result = await self._classify(image, message.body)
+        # What was filed just before, so that a photo and its twin are read
+        # alike. Sent apart from the caption, which stays as the sender wrote it.
+        neighbours = ""
+        if self._expenses is not None:
+            neighbours = neighbour_context(
+                recent_neighbours(await self._expenses.load_expenses(), message.message_id)
+            )
+        if neighbours:
+            result = await self._classify(image, message.body, neighbours)
+        else:
+            result = await self._classify(image, message.body)
         return await self._act_on(message, result, photo_path)
 
     # ----------------------------------------------------------------- #
