@@ -3,11 +3,7 @@
 import logging
 
 from .classifier import ClassificationResult
-from .expenses import (
-    build_expense,
-    merge_evidence,
-)
-from .matching import MatchKind, find_match
+from .matching import MatchKind
 from .outcome import Outcome
 from .replies import find_date
 from .schema import (
@@ -47,16 +43,7 @@ class Orders:
 
         existing = await self._expenses.load_expenses()
         matches = [
-            find_match(
-                order,
-                DocumentType.BILL,
-                existing,
-                self._recipients,
-                message.received_on,
-                stated_on,
-                caption=message.body,
-                message_number=message.message_id,
-            )
+            await self._match(message, order, DocumentType.BILL, stated_on, existing)
             for order in orders
         ]
         if not confirmed:
@@ -75,35 +62,16 @@ class Orders:
         created: list[ExpenseRecord] = []
         details: list[str] = []
         for order, match in zip(orders, matches, strict=True):
-            target = match.expense if match.kind in (MatchKind.ENRICH, MatchKind.ASK) else None
-            if target is not None and target.expense_id not in used:
-                used.add(target.expense_id)
-                row = merge_evidence(
-                    target,
-                    order,
-                    DocumentType.BILL,
-                    url,
-                    self._recipients,
-                    stated_on,
-                    message.received_on,
-                )
-                await self._expenses.update_expense(row)
+            row, merged = await self._merge_or_create(
+                message, order, DocumentType.BILL, match, url, stated_on, comment, taken=used
+            )
+            if merged:
                 details.append(
                     f"{row.expense_id}: {row.amount_k_idr} k IDR to {row.vendor} (merged)"
                 )
-                continue
-            row = build_expense(
-                order,
-                DocumentType.BILL,
-                self._recipients,
-                message_url=url,
-                received_on=message.received_on,
-                comment=comment,
-                stated_on=stated_on,
-            )
-            await self._expenses.append_expense(row)
-            created.append(row)
-            details.append(f"{row.expense_id}: {row.amount_k_idr} k IDR to {row.vendor}")
+            else:
+                created.append(row)
+                details.append(f"{row.expense_id}: {row.amount_k_idr} k IDR to {row.vendor}")
 
         detail = f"{len(orders)} orders, " + "; ".join(details)
         detail += await self._settle_early_transfer(created, message)

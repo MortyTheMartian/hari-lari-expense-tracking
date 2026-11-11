@@ -8,6 +8,7 @@ message Telegram delivers twice never reaches it either.
 
 import asyncio
 import logging
+from datetime import date
 
 from .answers import Answers
 from .classifier import ClassificationResult
@@ -23,7 +24,7 @@ from .interpret import (
     Interpretation,
     OpenAIAnswerInterpreter,
 )
-from .matching import MatchKind, find_early_transfer, find_match, recent_neighbours
+from .matching import Match, MatchKind, find_early_transfer, find_match, recent_neighbours
 from .orders import Orders
 from .outcome import Classifier, Outcome, evidence_held, message_from, stored_verdict
 from .pricing import Usage
@@ -35,6 +36,7 @@ from .schema import (
     Action,
     DocumentType,
     ExpenseRecord,
+    ExtractedExpense,
     MessageKind,
 )
 from .sheets import telegram_message_url
@@ -233,17 +235,7 @@ class ExpensePipeline(Intake, Reporting, Answers, Splitting, Orders):
         url = telegram_message_url(message.chat.id, message.message_id)
         stated_on = find_date(message.body, message.received_on)
 
-        existing = await self._expenses.load_expenses()
-        match = find_match(
-            incoming,
-            document_type,
-            existing,
-            self._recipients,
-            message.received_on,
-            stated_on,
-            caption=message.body,
-            message_number=message.message_id,
-        )
+        match = await self._match(message, incoming, document_type, stated_on)
 
         if match.kind is MatchKind.DUPLICATE:
             return await self._remember(
@@ -327,21 +319,10 @@ class ExpensePipeline(Intake, Reporting, Answers, Splitting, Orders):
                 message_url=url,
             )
 
-        # A question that named one expense to merge with becomes that merge
-        # once someone says yes, which is what "ok" to it has to mean: filing a
-        # second row instead is the double count the question was raised about.
-        merging = match.expense if match.kind in (MatchKind.ENRICH, MatchKind.ASK) else None
-        if merging is not None:
-            merged = merge_evidence(
-                merging,
-                incoming,
-                document_type,
-                url,
-                self._recipients,
-                stated_on,
-                message.received_on,
-            )
-            await self._expenses.update_expense(merged)
+        row, merged = await self._merge_or_create(
+            message, incoming, document_type, match, url, stated_on, comment, taken=set()
+        )
+        if merged:
             return await self._remember(
                 message,
                 Action.ENRICHED_EXPENSE,
@@ -349,16 +330,84 @@ class ExpensePipeline(Intake, Reporting, Answers, Splitting, Orders):
                 # already recorded against the question that was asked, and
                 # repeating it back as a confirmation reads like being asked
                 # the same thing twice.
-                f"{merged.expense_id}: {merged.amount_k_idr} k IDR to {merged.vendor} "
-                f"now has {evidence_held(merged)}",
+                f"{row.expense_id}: {row.amount_k_idr} k IDR to {row.vendor} "
+                f"now has {evidence_held(row)}",
                 photo_path,
                 result=result,
-                expense_id=merged.expense_id,
+                expense_id=row.expense_id,
                 message_url=url,
             )
 
-        created = build_expense(
-            incoming,
+        detail = f"{row.expense_id}: {row.amount_k_idr} k IDR to {row.vendor}"
+        if document_type is DocumentType.BILL:
+            detail += await self._settle_early_transfer([row], message)
+        return await self._remember(
+            message,
+            Action.CREATED_EXPENSE,
+            detail,
+            photo_path,
+            result=result,
+            expense_id=row.expense_id,
+            message_url=url,
+        )
+
+    async def _match(
+        self,
+        message: Message,
+        document: ExtractedExpense,
+        document_type: DocumentType,
+        stated_on: date | None,
+        existing: list[ExpenseRecord] | None = None,
+    ) -> Match:
+        """What the books say about one document, read afresh unless rows are handed in."""
+        if existing is None:
+            existing = await self._expenses.load_expenses()
+        return find_match(
+            document,
+            document_type,
+            existing,
+            self._recipients,
+            message.received_on,
+            stated_on,
+            caption=message.body,
+            message_number=message.message_id,
+        )
+
+    async def _merge_or_create(
+        self,
+        message: Message,
+        document: ExtractedExpense,
+        document_type: DocumentType,
+        match: Match,
+        url: str,
+        stated_on: date | None,
+        comment: str,
+        taken: set[str],
+    ) -> tuple[ExpenseRecord, bool]:
+        """Carry out a match: add the document to the row it belongs to, or start one.
+
+        A question that named one expense to merge with becomes that merge once
+        someone says yes, which is what "ok" to it has to mean: filing a second
+        row instead is the double count the question was raised about. `taken`
+        holds the rows this photo has already merged into, so two orders on one
+        page never pile onto the same row. Returns the row and whether it was merged.
+        """
+        target = match.expense if match.kind in (MatchKind.ENRICH, MatchKind.ASK) else None
+        if target is not None and target.expense_id not in taken:
+            taken.add(target.expense_id)
+            row = merge_evidence(
+                target,
+                document,
+                document_type,
+                url,
+                self._recipients,
+                stated_on,
+                message.received_on,
+            )
+            await self._expenses.update_expense(row)
+            return row, True
+        row = build_expense(
+            document,
             document_type,
             self._recipients,
             message_url=url,
@@ -366,19 +415,8 @@ class ExpensePipeline(Intake, Reporting, Answers, Splitting, Orders):
             comment=comment,
             stated_on=stated_on,
         )
-        await self._expenses.append_expense(created)
-        detail = f"{created.expense_id}: {created.amount_k_idr} k IDR to {created.vendor}"
-        if document_type is DocumentType.BILL:
-            detail += await self._settle_early_transfer([created], message)
-        return await self._remember(
-            message,
-            Action.CREATED_EXPENSE,
-            detail,
-            photo_path,
-            result=result,
-            expense_id=created.expense_id,
-            message_url=url,
-        )
+        await self._expenses.append_expense(row)
+        return row, False
 
     async def _settle_early_transfer(self, arrived: list[ExpenseRecord], message: Message) -> str:
         """Pair freshly filed bills with a transfer that was sent before them.
