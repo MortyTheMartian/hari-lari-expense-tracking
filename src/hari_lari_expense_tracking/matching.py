@@ -31,21 +31,35 @@ from .schema import (
     round_up_to_k_idr,
 )
 
+# How far apart in time two documents of one expense may be. Every limit on a
+# date is one of these five, so the whole policy reads in one place and each
+# limit has exactly one name.
+#
+#   DATE_WINDOW             same recipient on both: the name already corroborates
+#                           the match, so the dates may drift.
+#   REIMBURSEMENT_WINDOW    a different name: a bill and the transfer reimbursing
+#                           it name different parties by design (the shop sold
+#                           the fruit, a staff member was paid back for buying
+#                           it), so amount and date carry the match alone. That
+#                           is weaker evidence and gets a tighter window.
+#   BATCH_WINDOW            bills in a batch: bought over several days and
+#                           reimbursed whenever someone gets round to it, and a
+#                           marketplace page dates its bill by a ship-by day or
+#                           by the day the screenshot was sent.
+#   SETTLEMENT_REACH        the furthest an exact amount is still worth a
+#                           question. A nota is written when the plants are
+#                           delivered and settled when someone gets round to
+#                           paying: a gardener's bill for 830,000 was paid 23
+#                           days later. Beyond a month the same round figure
+#                           twice is likelier two purchases than one.
+#   STATED_DATE_TOLERANCE   when a person typed the day a bill's transfer
+#                           happened, a transfer dated further from it than this
+#                           is a different payment.
 DATE_WINDOW = timedelta(days=7)
-
-# A bill and the transfer reimbursing it name different parties by design: the
-# shop sold the fruit, a staff member was paid back for buying it. So the names
-# cannot be required to agree, and the amount and date carry the match alone.
-# That is weaker evidence, so it is given a tighter window; reimbursements here
-# happen within a day or two, while a supplier's invoice may be paid later.
 REIMBURSEMENT_WINDOW = timedelta(days=3)
-
-# How far apart an exact amount is still worth following up. A nota is written
-# when the plants are delivered and settled when someone gets round to paying,
-# and in between it sits in a pile: a gardener's bill for 830,000 was paid 23
-# days later. Beyond a month, the same round figure twice is likelier to be two
-# purchases than one, and a question about it is noise.
+BATCH_WINDOW = timedelta(days=14)
 SETTLEMENT_REACH = timedelta(days=30)
+STATED_DATE_TOLERANCE = timedelta(days=1)
 
 # A bill total and the transfer that settles it can differ by rounding or a
 # small fee. Close but unequal is a question, never an automatic match.
@@ -65,11 +79,6 @@ MAX_BILLS_PER_TRANSFER = 6
 # too little to make unrelated bills add up by chance.
 BULK_SLACK_PER_MILLE = 4
 
-# A batch is bought over several days and reimbursed whenever someone gets
-# round to it, and a marketplace page dates its bill by a ship-by day or by the
-# day the screenshot was sent rather than by the order. Bills in a batch are
-# therefore looked for much further from the transfer than a single bill is.
-BATCH_WINDOW = timedelta(days=14)
 MAX_UNPAID_CONSIDERED = 16
 
 # When no combination of unpaid bills adds up to a transfer, the unpaid bills
@@ -85,10 +94,6 @@ BATCH_SHARE = 0.5
 # or six marketplace orders; for two bills a gap of 3 k is a coincidence, not a
 # fee. 180 k + 297 k = 477 k once passed for a 474 k transfer.
 SMALL_COMBINATION = 2
-
-# When a person typed the day a bill's transfer happened, a transfer dated
-# further from it than this is a different payment.
-STATED_DATE_TOLERANCE = timedelta(days=1)
 
 # Words that say nothing about what was bought.
 _FILLER = frozenset(
@@ -222,6 +227,21 @@ def find_match(
     caption: str = "",
     message_number: int | None = None,
 ) -> Match:
+    """What a document is to the books, decided in one fixed order.
+
+    1. The same transaction id: the payment is already recorded.
+    2. An amount in a currency the sheet does not total: a person decides.
+    3. Amount and date proximity: the exact-amount rows inside the date windows,
+       a transfer settling several bills, then an exact amount further off.
+    4. The messages just before this one (`_recent_decision`): the document sent
+       a moment ago is the likeliest pair, whatever the dates and names say. It
+       is taken only where it is surer than step 3 (see `_prefer`).
+    5. An amount a few thousand off from the same recipient's: a question.
+    6. Otherwise a new expense.
+
+    A wrong merge is worse than a question, so anything ambiguous stops at 3, 4
+    or 5 as a question and never as a guess.
+    """
     incoming_k = _amount_k(incoming)
 
     # A handwritten nota often gives no day, and the day it was photographed is
@@ -237,29 +257,9 @@ def find_match(
     # it counts for nothing and the day it was sent applies.
     incoming_date = stated_on or incoming.date_near(received_on) or received_on
 
-    # The transaction id on a transfer receipt identifies the payment itself, so
-    # it settles the question outright. This is the case the spreadsheet's
-    # Uncertainties sheet already records being resolved by hand: "same
-    # screenshot, exactly the same transaction-id, I only put it once".
-    #
-    # Restricted to documents that actually evidence a payment. Bills carry no
-    # reference, so a reference read off one is a misreading, and this rule
-    # overrides amount, date and recipient: acting on a bad id would merge two
-    # unrelated expenses.
-    documents_a_payment = document_type in (
-        DocumentType.TRANSFER_RECEIPT,
-        DocumentType.BILL_AND_RECEIPT,
-    )
-    incoming_txn = normalise_txn(incoming.transfer_txn_id) if documents_a_payment else ""
-    if incoming_txn:
-        for candidate in existing:
-            if normalise_txn(candidate.transfer_txn_id) == incoming_txn:
-                return Match(
-                    MatchKind.DUPLICATE,
-                    f"transaction {incoming.transfer_txn_id} is already recorded "
-                    f"as {candidate.expense_id}",
-                    expense=candidate,
-                )
+    duplicate = _already_recorded(incoming, document_type, existing)
+    if duplicate is not None:
+        return duplicate
 
     if incoming_k is None:
         return Match(
@@ -284,6 +284,88 @@ def find_match(
             DATE_WINDOW if candidate.expense_id in agreeing else REIMBURSEMENT_WINDOW,
         )
     ]
+
+    by_date = _decide_by_date(
+        incoming, incoming_k, incoming_date, document_type, existing, nearby, agreeing, recipients
+    )
+    by_recent = _recent_decision(
+        incoming,
+        incoming_k,
+        incoming_date,
+        document_type,
+        existing,
+        recipients,
+        caption,
+        message_number,
+    )
+    decision = _prefer(by_recent, by_date)
+    if decision is not None:
+        return decision
+
+    # Only worth raising for a party we recognise. Two unrelated expenses a few
+    # thousand rupiah apart are not a question anyone wants to be asked.
+    close = [
+        c
+        for c in nearby
+        if c.expense_id in agreeing
+        and c.amount_k_idr != incoming_k
+        and abs(c.amount_k_idr - incoming_k) <= TOLERANCE_K_IDR
+    ]
+    if close:
+        nearest = min(close, key=lambda c: abs(c.amount_k_idr - incoming_k))
+        return Match(
+            MatchKind.ASK,
+            f"{incoming_k} k IDR is within {TOLERANCE_K_IDR} of {nearest.expense_id} "
+            f"({nearest.amount_k_idr} k IDR, same recipient) but not equal to it",
+            candidates=close,
+        )
+
+    return Match(MatchKind.NEW, "nothing on file matches this amount and date")
+
+
+def _already_recorded(
+    incoming: ExtractedExpense, document_type: DocumentType, existing: Sequence[ExpenseRecord]
+) -> Match | None:
+    """The transaction id on a transfer receipt identifies the payment itself.
+
+    That settles the question outright. This is the case the spreadsheet's
+    Uncertainties sheet already records being resolved by hand: "same
+    screenshot, exactly the same transaction-id, I only put it once".
+
+    Restricted to documents that actually evidence a payment. Bills carry no
+    reference, so a reference read off one is a misreading, and this rule
+    overrides amount, date and recipient: acting on a bad id would merge two
+    unrelated expenses.
+    """
+    documents_a_payment = document_type in (
+        DocumentType.TRANSFER_RECEIPT,
+        DocumentType.BILL_AND_RECEIPT,
+    )
+    incoming_txn = normalise_txn(incoming.transfer_txn_id) if documents_a_payment else ""
+    if not incoming_txn:
+        return None
+    for candidate in existing:
+        if normalise_txn(candidate.transfer_txn_id) == incoming_txn:
+            return Match(
+                MatchKind.DUPLICATE,
+                f"transaction {incoming.transfer_txn_id} is already recorded "
+                f"as {candidate.expense_id}",
+                expense=candidate,
+            )
+    return None
+
+
+def _decide_by_date(
+    incoming: ExtractedExpense,
+    incoming_k: int,
+    incoming_date: date | None,
+    document_type: DocumentType,
+    existing: Sequence[ExpenseRecord],
+    nearby: Sequence[ExpenseRecord],
+    agreeing: set[str],
+    recipients: RecipientBook,
+) -> Match | None:
+    """Amount and date proximity: the rows inside the windows, then an exact amount further off."""
     equal = [c for c in nearby if c.amount_k_idr == incoming_k]
 
     if document_type is DocumentType.TRANSFER_RECEIPT:
@@ -307,53 +389,31 @@ def find_match(
         decision = _the_other_half_further_off(
             incoming_k, incoming_date, document_type, existing, nearby
         )
+    return decision
 
-    # The messages just before this one are the strongest evidence of what it
-    # pairs with, stronger than a date or a name that may have been misread.
-    # Tried after the date windows, and allowed to firm up their question.
-    recent = _recent_decision(
-        incoming,
-        incoming_k,
-        incoming_date,
-        document_type,
-        existing,
-        recipients,
-        caption,
-        message_number,
-    )
-    if recent is not None and (
-        decision is None
-        or (recent.adjacent and decision.kind is MatchKind.ASK)
+
+def _prefer(recent: Match | None, by_date: Match | None) -> Match | None:
+    """The messages just before outrank a date or name that may have been misread.
+
+    Tried after the date windows and allowed to firm up their question, never
+    to overturn a confident answer: it replaces nothing, an adjacent pairing
+    replaces a question, and a question about the very row the recent decision
+    names is replaced by that decision.
+    """
+    if recent is None:
+        return by_date
+    if (
+        by_date is None
+        or (recent.adjacent and by_date.kind is MatchKind.ASK)
         or (
-            decision.kind is MatchKind.ASK
+            by_date.kind is MatchKind.ASK
             and recent.kind in (MatchKind.ENRICH, MatchKind.ASK)
-            and decision.expense is not None
-            and decision.expense is recent.expense
+            and by_date.expense is not None
+            and by_date.expense is recent.expense
         )
     ):
-        decision = recent
-    if decision is not None:
-        return decision
-
-    # Only worth raising for a party we recognise. Two unrelated expenses a few
-    # thousand rupiah apart are not a question anyone wants to be asked.
-    close = [
-        c
-        for c in nearby
-        if c.expense_id in agreeing
-        and c.amount_k_idr != incoming_k
-        and abs(c.amount_k_idr - incoming_k) <= TOLERANCE_K_IDR
-    ]
-    if close:
-        nearest = min(close, key=lambda c: abs(c.amount_k_idr - incoming_k))
-        return Match(
-            MatchKind.ASK,
-            f"{incoming_k} k IDR is within {TOLERANCE_K_IDR} of {nearest.expense_id} "
-            f"({nearest.amount_k_idr} k IDR, same recipient) but not equal to it",
-            candidates=close,
-        )
-
-    return Match(MatchKind.NEW, "nothing on file matches this amount and date")
+        return recent
+    return by_date
 
 
 # The sending pattern is a bill and its transfer one after the other, so the
@@ -479,8 +539,7 @@ def _recent_decision(
         for row in recent
         if row.amount_k_idr == incoming_k and _lacks_the_other_half(row, document_type)
     ]
-    related = [(row, reasons) for row, reasons in waiting if reasons]
-    missing = "transfer" if document_type is DocumentType.TRANSFER_RECEIPT else "bill"
+    missing = _missing_half(document_type)
 
     # The document sent just before is the pair. Judged before the weaker
     # evidence, because adjacency needs none of it: a bill and its reimbursement
@@ -492,73 +551,85 @@ def _recent_decision(
         for row, reasons in waiting
         if abs(message_number - latest_message(row)) <= ADJACENT_MESSAGES
     ]
-    if len(adjacent) == 1:
-        row, reasons = adjacent[0]
-        how_far = abs(message_number - latest_message(row))
-        found = (
-            f"{row.expense_id} is for exactly this amount, still has no {missing}, and "
-            f"came {how_far} message(s) before this one"
-        )
-        if _within_window(row.expense_date, incoming_date, SETTLEMENT_REACH):
-            return Match(
-                MatchKind.ENRICH,
-                f"{found}, so they are taken as one expense",
-                expense=row,
-                adjacent=True,
-            )
-        return Match(
-            MatchKind.ASK,
-            f"{found}, but it is dated {_written(row.expense_date)} and this one "
-            f"{_written(incoming_date)}, so whether they are two halves of one expense or "
-            "two expenses needs a person",
-            expense=row,
-            candidates=[row],
-        )
-    if len(adjacent) > 1:
-        return Match(
-            MatchKind.ASK,
-            f"{len(adjacent)} expenses from the last few messages are for exactly this "
-            f"amount and still have no {missing}, so which one this belongs to is not clear",
-            candidates=[row for row, _ in adjacent],
-        )
+    if adjacent:
+        return _one_of_the_recent(adjacent, True, message_number, incoming_date, missing)
 
-    if len(related) == 1:
-        row, reasons = related[0]
-        how_far = abs(message_number - latest_message(row))
-        found = (
-            f"{row.expense_id} is for exactly this amount and still has no {missing}, and "
-            f"came {how_far} message(s) before this one ({', '.join(reasons)})"
-        )
-        strong = "the caption names its payee" in reasons
-        if strong and _within_window(row.expense_date, incoming_date, SETTLEMENT_REACH):
-            return Match(
-                MatchKind.ENRICH,
-                f"{found}, so they are taken as one expense",
-                expense=row,
-            )
-        why = (
-            f"it is dated {_written(row.expense_date)} and this one {_written(incoming_date)}"
-            if not _within_window(row.expense_date, incoming_date, SETTLEMENT_REACH)
-            else "nothing in the caption confirms the link"
-        )
-        return Match(
-            MatchKind.ASK,
-            f"{found}, but {why}, so whether they are two halves of one expense or "
-            "two expenses needs a person",
-            expense=row,
-            candidates=[row],
-        )
-    if len(related) > 1:
-        return Match(
-            MatchKind.ASK,
-            f"{len(related)} of the last few messages' expenses are for exactly this amount "
-            f"and still have no {missing}, so which one this belongs to is not clear",
-            candidates=[row for row, _ in related],
-        )
+    # Further back, something besides the amount has to tie the row to this
+    # document: its payee in the caption, the same recipient, category or words.
+    related = [(row, reasons) for row, reasons in waiting if reasons]
+    if related:
+        return _one_of_the_recent(related, False, message_number, incoming_date, missing)
 
     if document_type is DocumentType.TRANSFER_RECEIPT:
         return _match_several_bills(incoming_k, recent, incoming, recipients, existing)
     return None
+
+
+def _one_of_the_recent(
+    candidates: list[tuple[ExpenseRecord, list[str]]],
+    adjacent: bool,
+    message_number: int,
+    incoming_date: date | None,
+    missing: str,
+) -> Match:
+    """Pair with the one recent row that fits, or ask which of several it is.
+
+    Adjacent rows (`adjacent`) need no corroboration; rows merely among the last
+    few messages are paired only when the caption names their payee. Either way
+    a pair whose dates are far apart, or that nothing confirms, is a question.
+    """
+    if len(candidates) > 1:
+        lead = (
+            f"{len(candidates)} expenses from the last few messages"
+            if adjacent
+            else f"{len(candidates)} of the last few messages' expenses"
+        )
+        return Match(
+            MatchKind.ASK,
+            f"{lead} are for exactly this amount and still have no {missing}, "
+            "so which one this belongs to is not clear",
+            candidates=[row for row, _ in candidates],
+        )
+
+    row, reasons = candidates[0]
+    how_far = abs(message_number - latest_message(row))
+    if adjacent:
+        found = (
+            f"{row.expense_id} is for exactly this amount, still has no {missing}, and "
+            f"came {how_far} message(s) before this one"
+        )
+        confirmed = True
+    else:
+        found = (
+            f"{row.expense_id} is for exactly this amount and still has no {missing}, and "
+            f"came {how_far} message(s) before this one ({', '.join(reasons)})"
+        )
+        confirmed = "the caption names its payee" in reasons
+    in_reach = _within_window(row.expense_date, incoming_date, SETTLEMENT_REACH)
+    if confirmed and in_reach:
+        return Match(
+            MatchKind.ENRICH,
+            f"{found}, so they are taken as one expense",
+            expense=row,
+            adjacent=adjacent,
+        )
+    why = (
+        "nothing in the caption confirms the link"
+        if in_reach
+        else f"it is dated {_written(row.expense_date)} and this one {_written(incoming_date)}"
+    )
+    return Match(
+        MatchKind.ASK,
+        f"{found}, but {why}, so whether they are two halves of one expense or "
+        "two expenses needs a person",
+        expense=row,
+        candidates=[row],
+    )
+
+
+def _missing_half(document_type: DocumentType) -> str:
+    """What a row is waiting for, given the document that has just arrived."""
+    return "transfer" if document_type is DocumentType.TRANSFER_RECEIPT else "bill"
 
 
 def _match_several_bills(
@@ -744,8 +815,7 @@ def _recency(row: ExpenseRecord) -> tuple[date, int]:
     Telegram message numbers only grow, so of two rows on one day the one whose
     photo came later is the more recent.
     """
-    latest = max(_message_number(row.bill_photo_url), _message_number(row.transfer_photo_url))
-    return (row.expense_date or date.min, latest)
+    return (row.expense_date or date.min, latest_message(row))
 
 
 def _unpaid(nearby: Sequence[ExpenseRecord]) -> list[ExpenseRecord]:
@@ -867,7 +937,7 @@ def _the_other_half_further_off(
     if not waiting:
         return None
 
-    missing = "transfer" if document_type is DocumentType.TRANSFER_RECEIPT else "bill"
+    missing = _missing_half(document_type)
     if len(waiting) > 1:
         return Match(
             MatchKind.ASK,
