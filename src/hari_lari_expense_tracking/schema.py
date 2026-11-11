@@ -261,6 +261,19 @@ def is_a_share(comment: str) -> bool:
     return comment.startswith(SHARE_OF_A_PAYMENT)
 
 
+# How a row says its date was typed by a person rather than read off a photo.
+# A typed date outranks the transfer's, so a transfer arriving later must
+# leave it alone, and the row is the only place that survives to say so. Kept
+# in the comment, like the share marker, rather than in a column of its own on
+# a sheet that is also kept by hand. Added to the end of the comment rather
+# than the front, which belongs to the share marker.
+DATE_GIVEN_BY_HAND = "date given by hand"
+
+
+def is_dated_by_hand(comment: str) -> bool:
+    return DATE_GIVEN_BY_HAND in comment
+
+
 def new_expense_id(when: date, suffix: str) -> str:
     """Sortable and short enough to quote in a Telegram message."""
     return f"{OURS}{when:%Y%m%d}_{suffix}"

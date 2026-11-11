@@ -29,7 +29,7 @@ from .matching import Match, MatchKind, find_match
 from .pricing import Usage
 from .prompt import correction_caption, share_caption
 from .recipients import RecipientBook
-from .replies import Answer, Reply, parse_reply, what_went_wrong
+from .replies import Answer, Reply, find_date, parse_reply, what_went_wrong
 from .schema import (
     LOCAL_TZ,
     SHARE_OF_A_PAYMENT,
@@ -42,7 +42,7 @@ from .schema import (
 )
 from .sheets import telegram_message_url
 from .store import ExpenseStore, MessageLog, MessageRecord
-from .telegram import Chat, Message, TelegramClient, Update
+from .telegram import Chat, Message, PhotoSize, TelegramClient, Update
 
 log = logging.getLogger(__name__)
 
@@ -224,12 +224,22 @@ def _message_from(record: MessageRecord) -> Message:
 
     An answer arrives as its own message, but the row belongs to the photo, so
     that is the message the rest of the pipeline has to see.
+
+    Dated by the photo's own arrival rather than by now, because a bill with
+    no date of its own is dated by the day it reached the group: answering on Friday
+    about Tuesday's receipt must not file it under Friday, which would put it
+    outside the window of the transfer reimbursing it.
     """
+    # The photo is carried too, so that logging the rebuilt receipt again keeps
+    # the file_id: a record written for an answer replaces the question's, and
+    # one that forgot the photo would leave the next correction nothing to fetch.
+    photo = [PhotoSize(file_id=record.file_id, file_unique_id="")] if record.file_id else []
     return Message(
         message_id=record.message_id,
-        date=int(record.received_at.timestamp()),
+        date=record.message_date or int(record.received_at.timestamp()),
         chat=Chat(id=record.chat_id),
         caption=record.body,
+        photo=photo,
     )
 
 
@@ -364,7 +374,7 @@ class ExpensePipeline:
             return await self._remember(
                 message,
                 Action.AWAITING_CLASSIFIER,
-                "photo stored, classifier not wired up yet",
+                "photo received, classifier not wired up yet",
                 photo_path=photo_path,
             )
 
@@ -431,9 +441,12 @@ class ExpensePipeline:
         assert incoming is not None  # guaranteed by the Classification validator
         document_type = result.classification.document_type
         url = telegram_message_url(message.chat.id, message.message_id)
+        stated_on = find_date(message.body, message.received_on)
 
         existing = await self._expenses.load_expenses()
-        match = find_match(incoming, document_type, existing, self._recipients, message.received_on)
+        match = find_match(
+            incoming, document_type, existing, self._recipients, message.received_on, stated_on
+        )
 
         if match.kind is MatchKind.DUPLICATE:
             return await self._remember(
@@ -495,7 +508,7 @@ class ExpensePipeline:
         if match.kind is MatchKind.SETTLE_MANY:
             for candidate in match.candidates:
                 await self._expenses.update_expense(
-                    settle_with_transfer(candidate, incoming, url, self._recipients)
+                    settle_with_transfer(candidate, incoming, url, self._recipients, stated_on)
                 )
             return await self._remember(
                 message,
@@ -512,7 +525,9 @@ class ExpensePipeline:
         # second row instead is the double count the question was raised about.
         merging = match.expense if match.kind in (MatchKind.ENRICH, MatchKind.ASK) else None
         if merging is not None:
-            merged = merge_evidence(merging, incoming, document_type, url, self._recipients)
+            merged = merge_evidence(
+                merging, incoming, document_type, url, self._recipients, stated_on
+            )
             await self._expenses.update_expense(merged)
             return await self._remember(
                 message,
@@ -536,6 +551,7 @@ class ExpensePipeline:
             message_url=url,
             received_on=message.received_on,
             comment=comment,
+            stated_on=stated_on,
         )
         await self._expenses.append_expense(created)
         return await self._remember(
@@ -617,6 +633,24 @@ class ExpensePipeline:
             await self._telegram.send_message(owner, text)
         except Exception:
             log.exception("could not send the owner a copy")
+
+    async def report_failure(self, update: Update, error: BaseException) -> None:
+        """Tell the owner an update was lost, so the log line is not the only record.
+
+        Only the kind of error goes out, never its text: HTTP errors from the
+        Bot API carry the request URL, and that URL holds the bot token.
+        """
+        message = update.effective_message
+        where = (
+            f"message {message.message_id} in chat {message.chat.id}"
+            if message is not None
+            else "an update with no message"
+        )
+        await self._tell_owner(
+            f"Update {update.update_id} failed and will not be retried ({where}): "
+            f"{type(error).__name__}. Nothing was filed for it; re-send the receipt "
+            "once the cause is fixed. The server log has the details."
+        )
 
     # ----------------------------------------------------------------- #
     # Answers
@@ -957,12 +991,11 @@ class ExpensePipeline:
         decided by a person and checked against the receipt, and a model
         echoing a figure back is one more place for it to change.
         """
-        if self._classify is None or not asked.photo_path:
+        if self._classify is None:
             return None
-        try:
-            image = Path(asked.photo_path).read_bytes()
-        except OSError:
-            log.warning("cannot re-read %s to divide it", asked.photo_path)
+        image = await self._photo_again(asked)
+        if image is None:
+            log.warning("cannot get the photo for %s back to divide it", asked.message_id)
             return None
 
         caption = share_caption(
@@ -971,7 +1004,7 @@ class ExpensePipeline:
         try:
             result = await self._classify(image, caption)
         except Exception:
-            log.exception("reading a share of %s failed", asked.photo_path)
+            log.exception("reading a share of message %s failed", asked.message_id)
             return None
 
         verdict = result.classification
@@ -1007,12 +1040,14 @@ class ExpensePipeline:
         None when it cannot be done, which leaves the parsed figure to be
         applied on its own rather than losing the answer.
         """
-        if self._classify is None or not asked.photo_path:
+        if self._classify is None:
             return None
-        try:
-            image = Path(asked.photo_path).read_bytes()
-        except OSError:
-            log.warning("cannot re-read %s, so applying the answer as typed", asked.photo_path)
+        image = await self._photo_again(asked)
+        if image is None:
+            log.warning(
+                "cannot get the photo for %s back, so applying the answer as typed",
+                asked.message_id,
+            )
             return None
 
         caption = correction_caption(said=said, asked=asked.summary, caption=asked.body)
@@ -1082,6 +1117,7 @@ class ExpensePipeline:
             message_url=url,
             received_on=receipt.received_on,
             comment=comment,
+            stated_on=find_date(receipt.body, receipt.received_on),
         )
         await self._expenses.append_expense(created)
         return await self._remember(
@@ -1211,14 +1247,39 @@ class ExpensePipeline:
             return None
         return await self._telegram.download_photo(photo.file_id)
 
+    async def _photo_again(self, asked: MessageRecord) -> bytes | None:
+        """The photo a question was about, however long ago and wherever it went.
+
+        Fetched from Telegram by `file_id` first, because that survives a
+        restart and the local file does not. The copy at `photo_path` is the
+        fallback, for rows logged before `file_id` was kept and for when
+        Telegram cannot be reached. None when neither yields anything.
+        """
+        if asked.file_id:
+            try:
+                return await self._telegram.download_photo(asked.file_id)
+            except Exception:
+                log.exception("could not download file %s again", asked.file_id)
+        if asked.photo_path:
+            try:
+                return Path(asked.photo_path).read_bytes()
+            except OSError:
+                log.warning("cannot read %s either", asked.photo_path)
+        return None
+
     def _store_photo(self, message: Message, image: bytes | None) -> str | None:
-        """Keep the original image: it is the evidence behind the row.
+        """Keep the original image locally, when asked to.
+
+        The evidence behind a row is the photo in the Telegram thread, which
+        `file_id` reaches at any time, so the local copy is optional
+        (`KEEP_PHOTOS=false`, as on Cloud Run where disk is memory). None when
+        not kept; callers must not assume a path exists.
 
         Named after the chat and message it came from, so re-running cannot
         produce a second copy.
         """
         photo = message.largest_photo
-        if photo is None or image is None:
+        if photo is None or image is None or not self._settings.keep_photos:
             return None
         directory: Path = self._settings.photo_dir
         directory.mkdir(parents=True, exist_ok=True)
@@ -1239,6 +1300,7 @@ class ExpensePipeline:
         usage: Usage | None = None,
     ) -> Outcome:
         verdict: Classification | None = result.classification if result else None
+        photo = message.largest_photo
         if result is not None:
             usage = result.usage
         await self._log.record(
@@ -1246,12 +1308,14 @@ class ExpensePipeline:
                 question_message_id=question_message_id,
                 chat_id=message.chat.id,
                 message_id=message.message_id,
+                message_date=message.date,
                 sender=message.sender.label if message.sender else "",
-                has_photo=message.largest_photo is not None,
+                has_photo=photo is not None,
                 body=message.body,
                 action=action,
                 detail=detail,
                 photo_path=photo_path,
+                file_id=photo.file_id if photo else None,
                 message_url=message_url,
                 expense_id=expense_id,
                 kind=verdict.kind.value if verdict else "",

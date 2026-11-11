@@ -29,12 +29,31 @@ class MessageRecord(BaseModel):
     chat_id: int
     message_id: int
     received_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+
+    # Telegram's own timestamp, which is the day the message reached the group.
+    # `received_at` is when this record was written, and the two part company
+    # as soon as a receipt is rebuilt from the log to act on an answer: the
+    # photo arrived on Tuesday and the answer comes on Friday. A bill with no
+    # date of its own is dated by the day it arrived, so without this the row is
+    # filed under the day it was discussed and stops matching its transfer.
+    # Zero for rows written before this column existed, which is why
+    # `received_at` remains the fallback rather than the clock.
+    message_date: int = 0
+
     sender: str = ""
     has_photo: bool = False
     body: str = ""
     action: Action
     detail: str = ""
     photo_path: str | None = None
+
+    # Telegram's handle on the photo, which stays valid for the life of the bot
+    # and is how the photo is fetched again after the file at `photo_path` has
+    # gone: a cold start on Cloud Run leaves nothing on disk, and without this a
+    # split is refused and a sentence correction falls back to the typed figure.
+    # None for rows written before this column existed, which fall back to
+    # `photo_path`.
+    file_id: str | None = None
     message_url: str | None = None
     expense_id: str | None = None
 

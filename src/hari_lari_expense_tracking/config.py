@@ -63,6 +63,21 @@ class Settings(BaseSettings):
 
     data_dir: Path = Path("data")
 
+    keep_photos: bool = Field(
+        default=True,
+        description="Whether to write each photo to data/photos/. Telegram's file_id is "
+        "logged either way and is what a later correction re-downloads, so the local "
+        "copy is a convenience for development. Set false on Cloud Run, whose "
+        "filesystem is memory and would count every JPEG against the instance limit.",
+    )
+
+    allow_local_stores: bool = Field(
+        default=False,
+        description="Let the webhook server run without a spreadsheet, writing JSONL under "
+        "data/ instead. For development only: on Cloud Run those files vanish with the "
+        "instance, so the server refuses to start without a reachable sheet unless this is set.",
+    )
+
     @field_validator("telegram_group_chat_id", "telegram_owner_chat_id", mode="before")
     @classmethod
     def _blank_is_unset(cls, value: object) -> object:

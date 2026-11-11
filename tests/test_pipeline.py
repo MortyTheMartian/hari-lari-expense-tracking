@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 import pytest
@@ -31,6 +32,18 @@ async def test_a_photo_is_stored_and_held_for_the_classifier(pipeline, telegram,
     stored = list(Path(settings.photo_dir).iterdir())
     assert len(stored) == 1
     assert stored[0].read_bytes() == telegram.photo_bytes
+
+
+async def test_a_photo_is_not_written_to_disk_when_told_not_to(pipeline, settings):
+    settings.keep_photos = False
+
+    outcome = await handle(pipeline, make_update(with_photo=True, caption="cement"))
+
+    assert outcome.action is Action.AWAITING_CLASSIFIER
+    assert not settings.photo_dir.exists(), "nothing should have been written"
+    logged = json.loads(settings.message_log_path.read_text().splitlines()[-1])
+    assert logged["photo_path"] is None
+    assert logged["file_id"] == "large", "but Telegram's id is kept, to fetch it again"
 
 
 async def test_ordinary_chatter_never_reaches_the_classifier(pipeline, telegram):

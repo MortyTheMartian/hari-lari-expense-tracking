@@ -41,7 +41,9 @@ class RecipientBook:
     @classmethod
     def from_csv(cls, path: Path) -> "RecipientBook":
         if not path.exists():
-            log.info("no recipient alias file at %s; names are used as printed", path)
+            # In production, a missing alias file breaks reconciliation, so this must
+            # be a warning rather than an informational message.
+            log.warning("no recipient alias file at %s; names are used as printed", path)
             return cls()
         aliases: dict[str, str] = {}
         with path.open(encoding="utf-8", newline="") as handle:

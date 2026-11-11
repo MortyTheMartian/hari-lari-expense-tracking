@@ -23,10 +23,19 @@ SECRET_HEADER = "x-telegram-bot-api-secret-token"
 def create_app(settings: Settings | None = None) -> FastAPI:
     resolved = settings or get_settings()
 
+    # Without a secret the check on the webhook is skipped and anyone who finds
+    # the URL can post expenses into the sheet, so there is nothing to serve.
+    if not resolved.telegram_webhook_secret:
+        raise RuntimeError(
+            "TELEGRAM_WEBHOOK_SECRET is not set; refusing to serve an unauthenticated webhook"
+        )
+
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        # Strict, so a missing or unreachable sheet stops the container starting
+        # instead of quietly filing receipts into files that die with the instance.
+        message_log, expenses = build_stores(resolved, strict=not resolved.allow_local_stores)
         telegram = TelegramClient(resolved.telegram_bot_token)
-        message_log, expenses = build_stores(resolved)
         app.state.telegram = telegram
         app.state.pipeline = ExpensePipeline(
             telegram=telegram,
@@ -58,7 +67,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         secret: str | None = Header(default=None, alias=SECRET_HEADER),
     ) -> Response:
         expected = resolved.telegram_webhook_secret
-        if expected and not hmac.compare_digest(secret or "", expected):
+        if not hmac.compare_digest(secret or "", expected):
             log.warning("rejected a webhook call with a bad secret token")
             return Response(status_code=403)
 
@@ -67,12 +76,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         # Telegram keeps retrying anything not answered with a 200, so a failure
         # here must not become a retry storm. Nothing reaches the message log
         # unless the message was handled, so a message lost this way is visible
-        # by its absence and can be replayed.
+        # by its absence and can be replayed. The owner is told as well, so that
+        # absence is not the only way anyone finds out.
+        pipeline = request.app.state.pipeline
         try:
-            outcome = await request.app.state.pipeline.handle(update)
+            outcome = await pipeline.handle(update)
             log.info("update %s -> %s", update.update_id, outcome)
-        except Exception:
+        except Exception as error:
             log.exception("update %s failed and will not be retried", update.update_id)
+            await pipeline.report_failure(update, error)
 
         return Response(status_code=200)
 

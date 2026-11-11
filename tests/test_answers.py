@@ -17,6 +17,7 @@ import pytest
 from hari_lari_expense_tracking.interpret import Intent, Understanding
 from hari_lari_expense_tracking.pipeline import ExpensePipeline
 from hari_lari_expense_tracking.schema import (
+    DATE_GIVEN_BY_HAND,
     Action,
     Category1,
     Category2,
@@ -30,6 +31,7 @@ from .conftest import (
     OWNER_CHAT_ID,
     FakeClassifier,
     FakeInterpreter,
+    days_ago,
     make_expense,
     make_result,
 )
@@ -60,7 +62,9 @@ def rows(settings) -> list[dict]:
     return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
 
 
-async def ask_about_an_unreadable_bill(telegram, settings, stores):
+async def ask_about_an_unreadable_bill(
+    telegram, settings, stores, sent_days_ago: int = 0, caption: str | None = None
+):
     """A bill whose total nobody could read, so it becomes a question."""
     unreadable = make_result(
         kind=MessageKind.INCONCLUSIVE,
@@ -70,7 +74,9 @@ async def ask_about_an_unreadable_bill(telegram, settings, stores):
         confidence=0.4,
     )
     pipeline = build(telegram, settings, stores, FakeClassifier(unreadable))
-    outcome = await send(pipeline, message_id=7, with_photo=True)
+    outcome = await send(
+        pipeline, message_id=7, with_photo=True, sent_days_ago=sent_days_ago, caption=caption
+    )
     assert outcome.action is Action.ASKED_HUMAN
     return pipeline
 
@@ -92,6 +98,36 @@ async def test_the_row_belongs_to_the_receipt_not_to_the_reply(telegram, setting
 
     [row] = rows(settings)
     assert row["bill_photo_url"].endswith("/7"), "the receipt, not the message answering it"
+
+
+async def test_a_bill_answered_days_later_keeps_the_day_it_arrived(telegram, settings, stores):
+    """The photo is Tuesday's and the answer is Friday's.
+
+    A bill with no transfer is dated by the day it reached the group, and the
+    row belongs to the photo rather than to the sentence about it. Dating it
+    by the answer moved every corrected bill forward to whenever someone got
+    round to replying, which is days away from the transfer reimbursing it and
+    outside the window that pairs the two.
+    """
+    pipeline = await ask_about_an_unreadable_bill(telegram, settings, stores, sent_days_ago=3)
+
+    await send(pipeline, message_id=8, text="260000", reply_to=telegram.last_question_id)
+
+    [row] = rows(settings)
+    assert row["expense_date"] == days_ago(3), "the day of the photo, not of the answer"
+
+
+async def test_a_date_typed_beside_the_photo_outlives_the_question(telegram, settings, stores):
+    """The caption belongs to the photo, so it still dates the row once answered."""
+    pipeline = await ask_about_an_unreadable_bill(
+        telegram, settings, stores, sent_days_ago=1, caption=f"nota {days_ago(5)}"
+    )
+
+    await send(pipeline, message_id=8, text="260000", reply_to=telegram.last_question_id)
+
+    [row] = rows(settings)
+    assert row["expense_date"] == days_ago(5)
+    assert DATE_GIVEN_BY_HAND in row["comment"]
 
 
 async def test_an_answer_is_confirmed_in_the_group(telegram, settings, stores):
@@ -288,7 +324,7 @@ async def test_a_sentence_reclassifies_the_whole_expense(telegram, settings, sto
 
 
 async def asked_whether_two_are_one(telegram, settings, stores, interpreter=None):
-    """A till receipt and the transfer paying it back, eight days apart.
+    """A till receipt and the transfer paying it back, a week apart.
 
     The amounts agree to the rupiah, so the bot asks instead of guessing. This
     is the real 533,775 pair that was filed as two rows for the same money.
@@ -309,7 +345,7 @@ async def asked_whether_two_are_one(telegram, settings, stores, interpreter=None
         make_result(
             document_type=DocumentType.TRANSFER_RECEIPT,
             expense=make_expense(
-                amount=533_775, recipient="RECIPIENT THREE AAAAA", document_date="2026-10-28"
+                amount=533_775, recipient="RECIPIENT THREE AAAAA", document_date=days_ago(7)
             ),
         )
     )
@@ -594,6 +630,87 @@ async def test_an_answer_typed_plainly_in_the_group_still_lands(telegram, settin
     merged_into_one(settings)
 
 
+async def test_a_sentence_after_a_cold_start_still_reads_the_photo(telegram, settings, stores):
+    """The case file_id exists for: nothing on disk, so the photo is fetched again.
+
+    Without it the correction fell back to the typed figure and left the row
+    saying Unknown.
+    """
+    pipeline, _, transfer_question = await the_batch_of_five(telegram, settings, stores)
+    for photo in settings.photo_dir.glob("*.jpg"):
+        photo.unlink()
+    telegram.downloaded.clear()
+    pipeline._classify = reread = FakeClassifier(
+        make_result(
+            document_type=DocumentType.BILL,
+            confidence=0.95,
+            expense=make_expense(
+                amount=260_000,
+                recipient="Restoware",
+                description="kitchen knife",
+                transfer_txn_id=None,
+            ),
+        )
+    )
+
+    await send(
+        pipeline,
+        message_id=7,
+        text="The Restoware bill is 260k for a kitchen knife",
+        reply_to=transfer_question,
+    )
+
+    assert telegram.downloaded == ["large"], "fetched from Telegram by its file_id"
+    [(image, _)] = reread.calls
+    assert image == telegram.photo_bytes
+    corrected = next(row for row in closed_cleanly(settings) if row["amount_k_idr"] == 260)
+    assert corrected["vendor"] == "Restoware", "read again, not left as Unknown"
+
+
+async def test_the_photo_on_disk_stands_in_when_telegram_cannot_be_reached(
+    telegram, settings, stores
+):
+    pipeline, _, transfer_question = await the_batch_of_five(telegram, settings, stores)
+
+    async def unreachable(file_id: str) -> bytes:
+        raise RuntimeError("telegram is down")
+
+    telegram.download_photo = unreachable
+    pipeline._classify = reread = FakeClassifier(
+        make_result(
+            document_type=DocumentType.BILL,
+            confidence=0.95,
+            expense=make_expense(amount=260_000, recipient="Restoware", transfer_txn_id=None),
+        )
+    )
+
+    await send(
+        pipeline,
+        message_id=7,
+        text="The Restoware bill is 260k for a kitchen knife",
+        reply_to=transfer_question,
+    )
+
+    [(image, _)] = reread.calls
+    assert image == telegram.photo_bytes, "the local copy was used"
+
+
+async def test_the_file_id_is_kept_with_the_receipt_through_an_answer(telegram, settings, stores):
+    """An answer re-logs the receipt, and must not forget the photo's handle."""
+    await ask_about_an_unreadable_bill(telegram, settings, stores)
+    pipeline = build(telegram, settings, stores, FakeClassifier(make_result()))
+
+    await send(pipeline, message_id=8, text="260k", reply_to=telegram.last_question_id)
+
+    records = [
+        json.loads(line)
+        for line in (settings.data_dir / "log.jsonl").read_text().splitlines()
+        if line.strip()
+    ]
+    receipt = [record for record in records if record["message_id"] == 7]
+    assert receipt and all(record["file_id"] == "large" for record in receipt)
+
+
 async def test_a_sentence_falls_back_to_its_figure_when_the_photo_is_gone(
     telegram, settings, stores
 ):
@@ -601,6 +718,11 @@ async def test_a_sentence_falls_back_to_its_figure_when_the_photo_is_gone(
     pipeline, _, transfer_question = await the_batch_of_five(telegram, settings, stores)
     for photo in settings.photo_dir.glob("*.jpg"):
         photo.unlink()
+
+    async def unreachable(file_id: str) -> bytes:
+        raise RuntimeError("telegram is down")
+
+    telegram.download_photo = unreachable
 
     await send(
         pipeline,

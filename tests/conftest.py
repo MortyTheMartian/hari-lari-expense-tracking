@@ -1,4 +1,5 @@
 import os
+from datetime import datetime, time, timedelta
 
 import pytest
 
@@ -14,6 +15,7 @@ from hari_lari_expense_tracking.interpret import (
 from hari_lari_expense_tracking.pricing import Usage
 from hari_lari_expense_tracking.replies import find_amounts
 from hari_lari_expense_tracking.schema import (
+    LOCAL_TZ,
     Classification,
     Currency,
     DocumentType,
@@ -27,10 +29,26 @@ from hari_lari_expense_tracking.telegram import Message
 GROUP_CHAT_ID = -1002223334445
 OWNER_CHAT_ID = 777001
 
+# The fixtures are one evening in the group, and which evening it was must not
+# matter. Pinning it to 4 November 2026 is what rotted the suite: the messages
+# stayed on that date while anything taken from the clock moved on, until a
+# bill rebuilt from the log was dated the day the suite ran, days after the
+# transfer reimbursing it, and the batch of five stopped settling. Every date
+# the fixtures carry is an offset from the day the suite runs.
+TODAY = datetime.now(LOCAL_TZ).date()
+
+# As Telegram sends it: seconds since the epoch, 14:30 local.
+SENT_AT = int(datetime.combine(TODAY, time(14, 30), tzinfo=LOCAL_TZ).timestamp())
+
+
+def days_ago(days: int) -> str:
+    """A document date that many days before the fixtures' own day."""
+    return (TODAY - timedelta(days=days)).isoformat()
+
 
 def make_expense(**overrides) -> ExtractedExpense:
     fields = {
-        "document_date": "2026-11-04",
+        "document_date": days_ago(0),
         "category_1": Category1.CONSTRUCTION,
         "category_2": Category2.CONSTRUCTION_MATERIALS,
         "category_3": None,
@@ -188,6 +206,7 @@ def settings(tmp_path) -> Settings:
         data_dir=tmp_path,
         google_sheet_id="",
         google_service_account_file=tmp_path / "no-such-key.json",
+        allow_local_stores=True,
     )
 
 
@@ -244,14 +263,19 @@ def make_update(
     with_photo: bool = False,
     from_bot: bool = False,
     reply_to: int | None = None,
+    sent_days_ago: int = 0,
 ) -> dict:
-    """A Telegram update shaped the way the real API sends one."""
+    """A Telegram update shaped the way the real API sends one.
+
+    `sent_days_ago` puts the message on an earlier day, which is how a photo
+    taken on Tuesday and discussed on Friday can be told apart at all.
+    """
     message: dict = {
         "message_id": message_id,
-        # 2026-11-04 14:30 in Bali, the same day the fixture documents carry.
-        # A bill with no receipt is dated by the day it reached the group, so a
+        # 14:30 in Bali on the same day the fixture documents carry. A bill
+        # with no receipt is dated by the day it reached the group, so a
         # message date adrift from the document date makes the two unmatchable.
-        "date": 1793773800,
+        "date": SENT_AT - sent_days_ago * 86_400,
         "chat": {"id": chat_id, "type": "supergroup", "title": "Hari Lari Expenses"},
         "from": {
             "id": 555,
@@ -274,7 +298,7 @@ def make_update(
         # bot has to remember which message each question was asked as.
         message["reply_to_message"] = {
             "message_id": reply_to,
-            "date": 1793773800,
+            "date": SENT_AT,
             "chat": {"id": chat_id, "type": "supergroup"},
         }
     return {"update_id": update_id, "message": message}

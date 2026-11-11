@@ -275,6 +275,62 @@ async def test_a_division_files_one_row_for_each_share(telegram, settings, store
     assert filed[1]["category_1"] == Category1.CONSTRUCTION.value, "the budget it belongs to"
 
 
+async def test_a_division_after_a_cold_start_fetches_the_photo_again(telegram, settings, stores):
+    """Cloud Run starts with an empty disk, and a split used to be refused there.
+
+    The photo is fetched by the file_id the log kept, once for each share.
+    """
+    share = make_result(
+        document_type=DocumentType.TRANSFER_RECEIPT,
+        expense=make_expense(amount=1.0, recipient="DNID YUDXXXXX", document_date="2026-10-28"),
+    )
+    pipeline = build(
+        telegram,
+        settings,
+        stores,
+        FakeClassifier(a_combined_wage_transfer()),
+        splits_into(part(4_000_000, "the kitchen worker"), part(None, "the builder")),
+    )
+    await send(pipeline, message_id=1, with_photo=True)
+    for photo in settings.photo_dir.glob("*.jpg"):
+        photo.unlink()
+    telegram.downloaded.clear()
+    reading = reads_the_share({"the kitchen worker": share, "the builder": share})
+    pipeline._classify = reading
+
+    outcome = await send(pipeline, message_id=2, text="4jt kitchen, rest builder")
+
+    assert outcome.action is Action.CREATED_EXPENSE, "not refused for want of a file"
+    assert len(rows(settings)) == 2
+    assert telegram.downloaded == ["large", "large"], "fetched from Telegram, once per share"
+    assert all(image == telegram.photo_bytes for image, _ in reading.calls)
+
+
+async def test_a_division_with_the_photo_gone_everywhere_is_refused(telegram, settings, stores):
+    """No file on disk and Telegram unreachable: nothing is filed, and it says so."""
+    pipeline = build(
+        telegram,
+        settings,
+        stores,
+        FakeClassifier(a_combined_wage_transfer()),
+        splits_into(part(4_000_000, "the kitchen worker"), part(None, "the builder")),
+    )
+    await send(pipeline, message_id=1, with_photo=True)
+    for photo in settings.photo_dir.glob("*.jpg"):
+        photo.unlink()
+
+    async def unreachable(file_id: str) -> bytes:
+        raise RuntimeError("telegram is down")
+
+    telegram.download_photo = unreachable
+
+    outcome = await send(pipeline, message_id=2, text="4jt kitchen, rest builder")
+
+    assert outcome.action is Action.IGNORED
+    assert rows(settings) == []
+    assert "send the photo again" in telegram.texts_to(GROUP_CHAT_ID)[-1]
+
+
 async def test_the_same_payment_sent_twice_is_recognised_not_asked_about_again(
     telegram, settings, stores
 ):

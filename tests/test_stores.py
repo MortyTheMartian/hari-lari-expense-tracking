@@ -4,10 +4,14 @@ Getting this wrong is not recoverable in the usual sense: a row appears in the
 real spreadsheet, in front of whoever is looking at it.
 """
 
+import pytest
+
 from hari_lari_expense_tracking.config import Settings
 from hari_lari_expense_tracking.sheets import (
     JsonlExpenseStore,
     JsonlMessageLog,
+    SheetsWorkbook,
+    SheetUnavailable,
     build_stores,
 )
 
@@ -47,6 +51,40 @@ def test_without_credentials_it_falls_back_rather_than_failing(settings):
 
     assert isinstance(message_log, JsonlMessageLog)
     assert isinstance(expenses, JsonlExpenseStore)
+
+
+def test_strict_refuses_to_fall_back_when_the_key_is_missing(settings):
+    """In production a bot on ephemeral files looks healthy and loses every row."""
+    settings.google_sheet_id = "a-real-sheet"
+    settings.google_service_account_file = settings.data_dir / "absent.json"
+
+    with pytest.raises(SheetUnavailable, match="absent.json"):
+        build_stores(settings, strict=True)
+
+
+def test_strict_refuses_when_no_sheet_is_configured(settings):
+    settings.google_sheet_id = ""
+
+    with pytest.raises(SheetUnavailable, match="GOOGLE_SHEET_ID"):
+        build_stores(settings, strict=True)
+
+
+def test_strict_refuses_when_the_sheet_cannot_be_opened(settings, monkeypatch):
+    settings.google_sheet_id = "a-real-sheet"
+    settings.google_service_account_json = "{}"
+
+    def unreachable(_settings):
+        raise ConnectionError("no route to sheets.googleapis.com")
+
+    monkeypatch.setattr(SheetsWorkbook, "open", staticmethod(unreachable))
+
+    with pytest.raises(SheetUnavailable, match="a-real-sheet.*ConnectionError"):
+        build_stores(settings, strict=True)
+
+
+def test_strict_and_local_contradict_each_other(settings):
+    with pytest.raises(ValueError):
+        build_stores(settings, local=True, strict=True)
 
 
 def test_the_warning_names_the_missing_piece(settings, caplog):

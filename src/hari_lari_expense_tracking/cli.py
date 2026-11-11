@@ -90,7 +90,8 @@ async def _poll(settings: Settings, local: bool) -> int:
             interpreter=build_interpreter(settings),
         )
         watching = settings.telegram_group_chat_id or "every chat (no group id set yet)"
-        print(f"Polling. Watching: {watching}. Photos go to {settings.photo_dir}/")
+        kept = f"go to {settings.photo_dir}/" if settings.keep_photos else "are not kept on disk"
+        print(f"Polling. Watching: {watching}. Photos {kept}.")
         # Said before the first message rather than after, because by then a
         # row is already in the spreadsheet.
         if local or not settings.has_sheet:

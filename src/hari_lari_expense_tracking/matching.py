@@ -121,6 +121,7 @@ def find_match(
     existing: Sequence[ExpenseRecord],
     recipients: RecipientBook,
     received_on: date | None = None,
+    stated_on: date | None = None,
 ) -> Match:
     incoming_k = _amount_k(incoming)
 
@@ -128,7 +129,11 @@ def find_match(
     # the one thing we do know about it. Without that it has no date at all and
     # so cannot be ruled out of anything, which would let an undated bill merge
     # silently with a transfer of the same amount from any month.
-    incoming_date = incoming.parsed_date or received_on
+    #
+    # A day typed beside the photo comes first, as it does on the row. A
+    # receipt re-sent a fortnight late with its real date in the caption has
+    # to be weighed against the transfers of that fortnight, not of today.
+    incoming_date = stated_on or incoming.parsed_date or received_on
 
     # The transaction id on a transfer receipt identifies the payment itself, so
     # it settles the question outright. This is the case the spreadsheet's

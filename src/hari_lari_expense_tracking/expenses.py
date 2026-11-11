@@ -8,10 +8,12 @@ from typing import TYPE_CHECKING
 
 from .recipients import UNKNOWN, RecipientBook
 from .schema import (
+    DATE_GIVEN_BY_HAND,
     DocumentType,
     ExpenseRecord,
     ExtractedExpense,
     evidence_for,
+    is_dated_by_hand,
     new_expense_id,
     round_up_to_k_idr,
 )
@@ -85,19 +87,32 @@ def build_expense(
     message_url: str | None,
     received_on: date,
     comment: str = "",
+    stated_on: date | None = None,
 ) -> ExpenseRecord:
-    """A new row. The k IDR figure is computed here, never by the classifier."""
+    """A new row. The k IDR figure is computed here, never by the classifier.
+
+    Dated by the first of three that is known: the day a person typed beside
+    the photo (`stated_on`), then the date the document itself carries, then
+    the day it reached the group. A transfer arriving later moves the date to
+    the day the money left, unless the date was typed, which is marked on the
+    row so that it can tell.
+    """
     exact = incoming.amount_idr
     if exact is None:
         raise ValueError(
             f"{incoming.currency.value} cannot be written to an IDR sheet without a rate"
         )
     evidence = evidence_for(document_type)
-    # The expense date is the day the money left the bank account, so only a
-    # transfer receipt can establish it. A bill on its own is dated by the day
-    # it reached the group, and a transfer arriving later corrects that.
-    paid_on = incoming.parsed_date if evidence.transfer else None
-    expense_date = paid_on or received_on
+    # The model is told to give no date rather than a day the document does
+    # not carry, so what it returns is a whole date or nothing. A bill cannot
+    # have been written after it was photographed, though, so one dated later
+    # than that is a misreading and the day it arrived is the better guess.
+    printed_on = incoming.parsed_date
+    if printed_on is not None and not evidence.transfer and printed_on > received_on:
+        printed_on = None
+    expense_date = stated_on or printed_on or received_on
+    if stated_on is not None:
+        comment = _note(comment, DATE_GIVEN_BY_HAND)
     return ExpenseRecord(
         expense_id=new_expense_id(expense_date, secrets.token_hex(3)),
         expense_date=expense_date,
@@ -127,6 +142,7 @@ def merge_evidence(
     document_type: DocumentType,
     message_url: str | None,
     recipients: RecipientBook,
+    stated_on: date | None = None,
 ) -> ExpenseRecord:
     """Add a second document to an expense we already hold.
 
@@ -135,6 +151,9 @@ def merge_evidence(
     The totals are not touched, because overwriting a bill's amount with a
     transfer amount would silently rewrite history when the two legitimately
     differ, as they do when one transfer settles two bills.
+
+    `stated_on` is a date typed beside the arriving document, which dates the
+    row in place of the transfer's own. Neither displaces a date already typed.
     """
     updates: dict[str, object] = {}
     arriving = evidence_for(document_type)
@@ -168,9 +187,16 @@ def merge_evidence(
         # Paying someone other than the vendor is a reimbursement.
         if is_new_party:
             updates["reimbursed_to"] = named
-        # Until now the date was the day the bill was sent. This is the outflow.
-        if incoming.parsed_date is not None:
-            updates["expense_date"] = incoming.parsed_date
+        # Until now the date was the bill's, or the day it was sent. This is the
+        # outflow, which outranks both, but not a day a person typed: that is
+        # the one date nobody read off a photo, and the reason it was typed at
+        # all is usually that the photo would have got it wrong.
+        if not is_dated_by_hand(existing.comment):
+            if stated_on is not None:
+                updates["expense_date"] = stated_on
+                updates["comment"] = _note(existing.comment, DATE_GIVEN_BY_HAND)
+            elif incoming.parsed_date is not None:
+                updates["expense_date"] = incoming.parsed_date
 
     return existing.model_copy(update=updates)
 
@@ -180,6 +206,7 @@ def settle_with_transfer(
     incoming: ExtractedExpense,
     message_url: str | None,
     recipients: RecipientBook,
+    stated_on: date | None = None,
 ) -> ExpenseRecord:
     """One of several bills paid off by a single transfer.
 
@@ -187,7 +214,7 @@ def settle_with_transfer(
     the amount on each row must be left exactly as its own bill stated it.
     """
     merged = merge_evidence(
-        existing, incoming, DocumentType.TRANSFER_RECEIPT, message_url, recipients
+        existing, incoming, DocumentType.TRANSFER_RECEIPT, message_url, recipients, stated_on
     )
     return merged.model_copy(
         update={"comment": _note(merged.comment, "settled together with other bills")}

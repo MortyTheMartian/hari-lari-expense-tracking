@@ -79,12 +79,14 @@ def a_question_about_a_photo(**overrides: Any) -> MessageRecord:
         "chat_id": -1007654321098,
         "message_id": 84,
         "received_at": datetime(2026, 11, 5, 8, 29, 38, tzinfo=UTC),
+        "message_date": 1793861378,
         "sender": "@MortyTheMartian",
         "has_photo": True,
         "body": "3.5j for kitchen worker and 3.5j for construction worker",
         "action": Action.ASKED_HUMAN,
         "detail": "this one payment covers more than one kind of expense",
         "photo_path": "data/photos/-1007654321098_84_AQADRRprG.jpg",
+        "file_id": "AgACAgQAAxkBAAIBVGZ-large",
         "question_message_id": 85,
     }
     return MessageRecord(**(fields | overrides))
@@ -97,6 +99,8 @@ def test_where_the_photo_went_survives_the_spreadsheet(log):
 
     (read_back,) = workbook._read_log()
     assert read_back.photo_path == "data/photos/-1007654321098_84_AQADRRprG.jpg"
+    assert read_back.message_date == 1793861378, "and the day the photo arrived with it"
+    assert read_back.file_id == "AgACAgQAAxkBAAIBVGZ-large", "and the handle to fetch it again"
 
 
 def test_every_field_of_a_record_has_a_column():
@@ -136,6 +140,7 @@ def test_a_column_added_on_the_end_is_filled_in_rather_than_refused(log):
     assert workbook._refresh_log_headers() == [
         f"{MESSAGE_LOG_TAB} (added {', '.join(MESSAGE_LOG_COLUMNS[-3:])})"
     ]
+    assert MESSAGE_LOG_COLUMNS[-2:] == ["message_date", "file_id"], "both appended last"
     assert tab.rows[0] == MESSAGE_LOG_COLUMNS
 
 
@@ -152,7 +157,8 @@ def test_columns_rearranged_under_existing_rows_is_reported_not_guessed(log):
 def test_a_record_with_no_photo_reads_back_without_one(log):
     """A blank cell is absence, not the string "None"."""
     workbook, _ = log
-    workbook._record(a_question_about_a_photo(has_photo=False, photo_path=None))
+    workbook._record(a_question_about_a_photo(has_photo=False, photo_path=None, file_id=None))
 
     (read_back,) = workbook._read_log()
     assert read_back.photo_path is None
+    assert read_back.file_id is None

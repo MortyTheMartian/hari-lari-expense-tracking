@@ -105,7 +105,9 @@ Receipt images are **not** copied into Google Drive. A service account has no Dr
 quota of its own, so uploads into a personal Drive fail in a confusing way. Instead each row
 links to the original Telegram message, which costs nothing, needs no second API, and opens
 the photo in its own thread with its caption, which is better provenance than a detached
-file. The images are also kept in `data/photos/`.
+file. Locally the images are also kept in `data/photos/`; set `KEEP_PHOTOS=false` to skip
+that (the Docker image does, since Cloud Run's disk is memory). The log keeps Telegram's
+`file_id` either way, which is what a later correction re-downloads.
 
 ## Running it
 
@@ -119,7 +121,7 @@ uv run expense-bot poll     # watch the group, no public URL needed
 
 With `TELEGRAM_GROUP_CHAT_ID` still blank, `poll` watches every chat and prints the chat id
 of whatever arrives, which is how you find the group's id. Fill it in afterwards so other
-chats are ignored. Every photo is saved to `data/photos/` and every message, expense or
+chats are ignored. Every photo is saved to `data/photos/` (unless `KEEP_PHOTOS=false`) and every message, expense or
 not, is appended to `data/message_log.jsonl`.
 
 Once deployed, point Telegram at the service and polling stops being available — Telegram

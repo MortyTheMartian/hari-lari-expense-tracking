@@ -1,0 +1,29 @@
+# Secrets and credentials never enter the build context
+.env*
+!.env.example
+.git
+*.json
+service-account*.json
+credentials*.json
+
+# Real expense data and receipt images stay local
+data/
+!data/.gitkeep
+*.xlsx
+*.pdf
+*Zone.Identifier
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+build/
+dist/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store

@@ -6,10 +6,14 @@ the books unnoticed, so the parser refuses the ambiguous case instead of
 picking the likelier reading.
 """
 
+from datetime import date
+
 import pytest
 
 from hari_lari_expense_tracking.replies import (
     Answer,
+    find_amounts,
+    find_date,
     parse_amount,
     parse_reply,
     what_went_wrong,
@@ -175,3 +179,92 @@ def test_a_reply_that_is_not_about_money_gets_the_general_explanation():
 
 def test_skipping_is_acknowledged_rather_than_corrected():
     assert "Left as it is" in what_went_wrong(parse_reply("skip"))
+
+
+# --- a date typed beside a photo ---------------------------------------- #
+
+# Fixed, unlike the pipeline's fixtures: nothing here reads the clock, and the
+# year-end case needs a known day to roll back from.
+SENT_ON = date(2026, 11, 12)
+
+
+@pytest.mark.parametrize(
+    "typed",
+    [
+        "28/10/2026",
+        "28/10/26",
+        "28-10-2026",
+        "28.10.2026",
+        "2026-10-28",
+        "28/10",
+        "28 Oktober 2026",
+        "28 okt",
+        "28 Okt.",
+        "28 October",
+        "28th of October",
+        "nota buah 28/10, 269k",
+        "bensin tgl 28 okt 2026 260rb",
+    ],
+)
+def test_the_ways_the_team_writes_a_day(typed):
+    assert find_date(typed, SENT_ON) == date(2026, 10, 28)
+
+
+def test_a_day_without_a_year_is_the_last_one_before_it_was_sent():
+    assert find_date("28/12", date(2027, 1, 3)) == date(2026, 12, 28)
+
+
+def test_the_same_day_written_twice_is_still_one_day():
+    assert find_date("28/10 (2026-10-28)", SENT_ON) == date(2026, 10, 28)
+
+
+@pytest.mark.parametrize(
+    ("typed", "why"),
+    [
+        ("28/10 and 29/10", "two days, and nothing says which"),
+        ("20/11/2026", "after the photo was sent"),
+        ("28/10/2025", "a year back, likelier a slip of the year"),
+        ("Oktober 2026", "a month with no day"),
+        ("31/02/2026", "not a day at all"),
+        ("1/2 paid", "a fraction"),
+        ("3/4 of the bags", "a fraction"),
+        ("2.5jt", "two and a half million"),
+        ("at 14.30", "the time"),
+        ("Rp 2.875.000", "an amount"),
+        ("1.234.567", "an amount"),
+        ("11/04 or 04/11", "two days"),
+        ("28 marketing", "a word that starts like a month"),
+        ("", "nothing"),
+    ],
+)
+def test_anything_doubtful_is_not_a_day(typed, why):
+    assert find_date(typed, SENT_ON) is None, why
+
+
+def test_day_first_even_when_it_could_be_either():
+    assert find_date("04/11", SENT_ON) == date(2026, 11, 4)
+
+
+@pytest.mark.parametrize(
+    ("typed", "expected"),
+    [
+        ("28.10.2026 260k", (260_000,)),
+        ("28.10.26 Rp 1.500.000", (1_500_000,)),
+        ("2026-10-28 260.000", (260_000,)),
+        ("28 Okt 2026 for 260000", (260_000,)),
+        ("28/10 2,5jt", (2_500_000,)),
+        ("paid 260k on 28.10.2026.", (260_000,)),
+    ],
+)
+def test_a_day_beside_an_amount_is_not_part_of_it(typed, expected):
+    """28.10.2026 has separators in it, so on its own it reads as 28 million."""
+    assert find_amounts(typed) == expected
+
+
+def test_a_day_on_its_own_is_not_an_amount():
+    assert parse_amount("28.10.2026") is None
+    assert parse_reply("28.10.2026").amount_idr is None
+
+
+def test_an_amount_beside_a_day_does_not_disturb_the_day():
+    assert find_date("Rp 1.500.000 on 28.10.2026", SENT_ON) == date(2026, 10, 28)

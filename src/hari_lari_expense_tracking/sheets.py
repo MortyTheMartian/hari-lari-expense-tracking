@@ -13,6 +13,8 @@ this layer twice.
 import asyncio
 import json
 import logging
+import random
+import time
 from collections import Counter
 from datetime import date, datetime
 from enum import Enum
@@ -98,6 +100,12 @@ MESSAGE_LOG_COLUMNS = [
     # only columns added on the end can be added to a log that already has
     # rows in it. Order here is cosmetic; a reordering is not.
     "photo_path",
+    # The day the message reached the group, which is not the minute this row
+    # was written. On the end for the same reason as `photo_path`.
+    "message_date",
+    # Telegram's handle on the photo, so it can be downloaded again when the
+    # file at `photo_path` is gone. On the end for the same reason.
+    "file_id",
 ]
 
 _MESSAGE_ID_COLUMN = MESSAGE_LOG_COLUMNS.index("message_id") + 1
@@ -117,6 +125,62 @@ def telegram_message_url(chat_id: int, message_id: int) -> str | None:
     if not supports_permalinks(chat_id):
         return None
     return f"https://t.me/c/{str(chat_id)[4:]}/{message_id}"
+
+
+class RetryingHTTPClient(gspread.HTTPClient):
+    """gspread's HTTP client, trying again when Google says it is busy.
+
+    A message costs six to eight reads against a quota of 60 a minute per user,
+    so a burst of receipts reaches the limit in ordinary use and the answer is a
+    429 that clears by itself. Without this the pipeline fails the message,
+    and the webhook, which must answer 200, then swallows it.
+
+    Retried: 429 and any 5xx. Not retried: 403, which here means a missing
+    share or a disabled API and will not mend by waiting, and every other 4xx.
+
+    The total wait is bounded, about a minute with the defaults, because the
+    pipeline holds a lock while it works and Cloud Run ends a request at its
+    timeout. Backing off for much longer would only turn a failed message into
+    a stalled queue behind it.
+
+    Retrying a write that failed with a 5xx can repeat one the server did
+    apply. For `update` that is harmless, it names its range; for `append_row`
+    it could file a row twice, which `expense-bot audit` exists to find.
+    """
+
+    ATTEMPTS = 6
+    BASE_DELAY = 2.0
+    MAX_DELAY = 30.0
+
+    @staticmethod
+    def _retryable(code: int) -> bool:
+        return code == 429 or 500 <= code <= 599
+
+    def _delay(self, attempt: int, error: gspread.exceptions.APIError) -> float:
+        """Exponential with jitter, or Google's own word when it gives one."""
+        advised = error.response.headers.get("Retry-After", "")
+        if advised.isdigit():
+            return min(float(advised), self.MAX_DELAY)
+        # Jitter so a retried burst does not come back in step with itself.
+        return min(self.BASE_DELAY * 2**attempt, self.MAX_DELAY) * random.uniform(0.75, 1.0)
+
+    def request(self, *args: Any, **kwargs: Any) -> Any:
+        for attempt in range(self.ATTEMPTS):
+            try:
+                return super().request(*args, **kwargs)
+            except gspread.exceptions.APIError as error:
+                if not self._retryable(error.code) or attempt == self.ATTEMPTS - 1:
+                    raise
+                delay = self._delay(attempt, error)
+                log.warning(
+                    "sheets answered %s; retrying in %.1fs (attempt %d of %d)",
+                    error.code,
+                    delay,
+                    attempt + 1,
+                    self.ATTEMPTS,
+                )
+                time.sleep(delay)
+        raise AssertionError("unreachable")  # pragma: no cover
 
 
 def _credentials(settings: Settings) -> Credentials:
@@ -197,7 +261,7 @@ class SheetsWorkbook:
 
     @classmethod
     def open(cls, settings: Settings) -> "SheetsWorkbook":
-        client = gspread.authorize(_credentials(settings))
+        client = gspread.authorize(_credentials(settings), http_client=RetryingHTTPClient)
         return cls(client.open_by_key(settings.google_sheet_id))
 
     # --- setup --------------------------------------------------------- #
@@ -512,18 +576,41 @@ def service_account_email(settings: Settings) -> str | None:
         return None
 
 
-def build_stores(settings: Settings, *, local: bool = False) -> tuple[MessageLog, ExpenseStore]:
+class SheetUnavailable(RuntimeError):
+    """The spreadsheet was required and could not be used."""
+
+
+def build_stores(
+    settings: Settings, *, local: bool = False, strict: bool = False
+) -> tuple[MessageLog, ExpenseStore]:
     """The spreadsheet when it is configured, local files otherwise.
 
     Falling back rather than failing keeps the bot usable while the Google
     Cloud side is still being set up. Pass local=True to stay off the
     spreadsheet deliberately, which is how a real receipt can be run through
     the whole pipeline without putting a row in front of anyone.
+
+    Pass strict=True in production, where the fallback is the worse outcome:
+    the JSONL files live on an instance's memory filesystem, so a bot that
+    quietly used them would look healthy and lose every row. Strict raises
+    SheetUnavailable instead, whether the sheet is unconfigured or unreachable.
     """
+    if strict and local:
+        raise ValueError("strict and local contradict each other")
     if not local:
         if settings.has_sheet:
-            workbook = SheetsWorkbook.open(settings)
+            try:
+                workbook = SheetsWorkbook.open(settings)
+            except Exception as error:
+                if strict:
+                    raise SheetUnavailable(
+                        f"cannot open the spreadsheet {settings.google_sheet_id}: "
+                        f"{type(error).__name__}: {error}"
+                    ) from error
+                raise
             return SheetsMessageLog(workbook), SheetsExpenseStore(workbook)
+        if strict:
+            raise SheetUnavailable(f"no spreadsheet to write to: {settings.missing_for_sheet}")
         log.warning(
             "not using the spreadsheet (%s); writing to %s and %s instead",
             settings.missing_for_sheet,

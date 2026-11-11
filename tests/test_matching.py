@@ -22,7 +22,7 @@ from hari_lari_expense_tracking.schema import (
     ExpenseRecord,
 )
 
-from .conftest import make_expense
+from .conftest import TODAY, make_expense
 
 
 @pytest.fixture
@@ -31,12 +31,16 @@ def recipients() -> RecipientBook:
 
 
 def record(
-    expense_id: str = "exp_20261104_aaa111",
+    expense_id: str = f"exp_{TODAY:%Y%m%d}_aaa111",
     *,
     amount_k_idr: int = 103,
     vendor: str = "I Wayan Test",
     reimbursed_to: str = "",
-    expense_date: date | None = date(2026, 11, 4),
+    # The fixtures' own day, since an incoming document from `make_expense`
+    # carries that date and these two are compared constantly. The explicit
+    # dates below are the real intervals from the spreadsheet and stay as
+    # written; it is only the pairing of the two defaults that has to hold.
+    expense_date: date | None = TODAY,
     bill_sent: bool = False,
     transfer_sent: bool = False,
     transfer_txn_id: str | None = None,

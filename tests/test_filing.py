@@ -4,23 +4,33 @@ These walk the journey the service is built around: a bill arrives, then days
 later the transfer receipt that settles it, and the two share one row.
 """
 
-from datetime import date
+from datetime import timedelta
 
 import pytest
 
 from hari_lari_expense_tracking.categories import Category1, Category2, Category3
+from hari_lari_expense_tracking.expenses import build_expense, settle_with_transfer
 from hari_lari_expense_tracking.pipeline import ExpensePipeline
 from hari_lari_expense_tracking.recipients import RecipientBook
 from hari_lari_expense_tracking.schema import (
     Action,
     DocumentType,
     MessageKind,
+    is_dated_by_hand,
 )
 from hari_lari_expense_tracking.sheets import telegram_message_url
 from hari_lari_expense_tracking.store import JsonlExpenseStore, JsonlMessageLog
 from hari_lari_expense_tracking.telegram import Update
 
-from .conftest import GROUP_CHAT_ID, FakeClassifier, make_expense, make_result, make_update
+from .conftest import (
+    GROUP_CHAT_ID,
+    TODAY,
+    FakeClassifier,
+    days_ago,
+    make_expense,
+    make_result,
+    make_update,
+)
 
 
 @pytest.fixture
@@ -60,9 +70,9 @@ def result_for(document_type: DocumentType, **expense_overrides):
 async def test_a_bill_then_the_transfer_reimbursing_it_make_one_row(telegram, settings, expenses):
     """The first real case the service was given, which it got wrong.
 
-    A handwritten fruit bill from TRIGUNA BUAH dated 3 November, then a BCA
-    transfer of the same 269,000 to NI WAYAN EXAMPLE on the 4th, who had bought
-    the fruit. Two names, one expense. It filed two rows.
+    A handwritten fruit bill from TRIGUNA BUAH, then a BCA transfer of the
+    same 269,000 the next day to NI WAYAN EXAMPLE, who had bought the fruit.
+    Two names, one expense. It filed two rows.
     """
     pipeline = build(
         telegram,
@@ -71,7 +81,7 @@ async def test_a_bill_then_the_transfer_reimbursing_it_make_one_row(telegram, se
             result_for(
                 DocumentType.BILL,
                 recipient="TRIGUNA BUAH",
-                document_date="2026-11-03",
+                document_date=days_ago(1),
                 amount=269_000.0,
                 description="mixed fruit",
             )
@@ -84,7 +94,7 @@ async def test_a_bill_then_the_transfer_reimbursing_it_make_one_row(telegram, se
         result_for(
             DocumentType.TRANSFER_RECEIPT,
             recipient="NI WAYAN EXAMPLE",
-            document_date="2026-11-04",
+            document_date=days_ago(0),
             amount=269_000.0,
             description="fruits",
             transfer_txn_id="20261104CENAIDJA51023992027",
@@ -103,7 +113,7 @@ async def test_a_bill_then_the_transfer_reimbursing_it_make_one_row(telegram, se
     assert row.amount_k_idr == 269
     assert row.bill_sent and row.transfer_sent
     # The expense date is the bank outflow, which only the transfer knows.
-    assert row.expense_date == date(2026, 11, 4)
+    assert row.expense_date == TODAY
     assert row.transfer_txn_id == "20261104CENAIDJA51023992027"
 
 
@@ -206,6 +216,140 @@ async def test_the_row_links_back_to_the_telegram_message(telegram, settings, ex
     row = (await expenses.load_expenses())[0]
     assert row.transfer_photo_url == telegram_message_url(GROUP_CHAT_ID, 4242)
     assert row.bill_photo_url is None, "a receipt is not a bill"
+
+
+# --- which day the row is dated by ------------------------------------- #
+
+
+def typed(days: int) -> str:
+    """A day as the team types one beside a photo: day first."""
+    return f"{TODAY - timedelta(days=days):%d/%m/%Y}"
+
+
+async def dated(expenses) -> str:
+    [row] = await expenses.load_expenses()
+    return row.expense_date.isoformat()
+
+
+async def test_a_bill_on_its_own_is_dated_by_the_bill(telegram, settings, expenses):
+    """Not by the day it reached the group, which can be days after it was written."""
+    bill = result_for(DocumentType.BILL, document_date=days_ago(2))
+    pipeline = build(telegram, settings, FakeClassifier(bill), expenses)
+
+    await send(pipeline, message_id=100)
+
+    assert await dated(expenses) == days_ago(2)
+
+
+async def test_a_bill_with_no_date_is_dated_by_the_day_it_arrived(telegram, settings, expenses):
+    bill = result_for(DocumentType.BILL, document_date=None)
+    pipeline = build(telegram, settings, FakeClassifier(bill), expenses)
+
+    await send(pipeline, message_id=100, sent_days_ago=1)
+
+    assert await dated(expenses) == days_ago(1)
+
+
+async def test_a_bill_dated_after_it_arrived_is_a_misreading(telegram, settings, expenses):
+    bill = result_for(DocumentType.BILL, document_date=days_ago(-3))
+    pipeline = build(telegram, settings, FakeClassifier(bill), expenses)
+
+    await send(pipeline, message_id=100)
+
+    assert await dated(expenses) == days_ago(0)
+
+
+async def test_a_typed_date_outranks_the_one_on_the_bill(telegram, settings, expenses):
+    bill = result_for(DocumentType.BILL, document_date=days_ago(2))
+    pipeline = build(telegram, settings, FakeClassifier(bill), expenses)
+
+    await send(pipeline, message_id=100, caption=f"bensin {typed(5)}")
+
+    [row] = await expenses.load_expenses()
+    assert row.expense_date.isoformat() == days_ago(5)
+    assert is_dated_by_hand(row.comment), "said on the row, so a transfer can tell"
+
+
+async def test_a_transfer_does_not_move_a_typed_date(telegram, settings, expenses):
+    """A transfer normally re-dates the row to the outflow. Not this one."""
+    bill = result_for(DocumentType.BILL, document_date=None)
+    pipeline = build(telegram, settings, FakeClassifier(bill), expenses)
+    await send(pipeline, message_id=100, caption=typed(5))
+
+    pipeline._classify = FakeClassifier(
+        result_for(DocumentType.TRANSFER_RECEIPT, document_date=days_ago(0))
+    )
+    second = await send(pipeline, message_id=101)
+
+    assert second.action is Action.ENRICHED_EXPENSE
+    [row] = await expenses.load_expenses()
+    assert row.transfer_sent
+    assert row.expense_date.isoformat() == days_ago(5)
+
+
+async def test_a_date_typed_beside_the_transfer_dates_the_row(telegram, settings, expenses):
+    bill = result_for(DocumentType.BILL, document_date=days_ago(4))
+    pipeline = build(telegram, settings, FakeClassifier(bill), expenses)
+    await send(pipeline, message_id=100)
+
+    pipeline._classify = FakeClassifier(
+        result_for(DocumentType.TRANSFER_RECEIPT, document_date=days_ago(0))
+    )
+    await send(pipeline, message_id=101, caption=typed(1))
+
+    [row] = await expenses.load_expenses()
+    assert row.expense_date.isoformat() == days_ago(1)
+    assert is_dated_by_hand(row.comment)
+
+
+async def test_a_bill_sent_late_is_matched_on_the_day_typed_beside_it(telegram, settings, expenses):
+    """The backfill: a receipt re-sent a fortnight on, captioned with its real day.
+
+    An undated nota and a reimbursement to someone else, so only the date and
+    amount can pair them. Weighed as of today it is ten days from its transfer,
+    which is a question for a person; weighed as of the day typed, it is the
+    same day and the two halves join.
+    """
+    transfer = result_for(
+        DocumentType.TRANSFER_RECEIPT,
+        recipient="NI WAYAN EXAMPLE",
+        document_date=days_ago(10),
+        amount=269_000.0,
+    )
+    pipeline = build(telegram, settings, FakeClassifier(transfer), expenses)
+    await send(pipeline, message_id=100, sent_days_ago=10)
+
+    pipeline._classify = FakeClassifier(
+        result_for(
+            DocumentType.BILL, recipient="TRIGUNA BUAH", document_date=None, amount=269_000.0
+        )
+    )
+    second = await send(pipeline, message_id=101, caption=f"buah {typed(10)}")
+
+    assert second.action is Action.ENRICHED_EXPENSE
+    [row] = await expenses.load_expenses()
+    assert row.bill_sent and row.transfer_sent
+    assert row.expense_date.isoformat() == days_ago(10)
+
+
+def test_a_typed_date_survives_a_transfer_settling_several_bills():
+    recipients = RecipientBook({})
+    bill = build_expense(
+        make_expense(document_date=days_ago(3)),
+        DocumentType.BILL,
+        recipients,
+        message_url=None,
+        received_on=TODAY,
+        stated_on=TODAY - timedelta(days=6),
+    )
+
+    settled = settle_with_transfer(
+        bill, make_expense(document_date=days_ago(0), amount=900_000.0), None, recipients
+    )
+
+    assert settled.expense_date == TODAY - timedelta(days=6)
+    assert is_dated_by_hand(settled.comment)
+    assert "settled together" in settled.comment
 
 
 # --- the bill and the receipt sharing a row ---------------------------- #
