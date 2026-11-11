@@ -14,6 +14,7 @@ import json
 
 import pytest
 
+from hari_lari_expense_tracking import matching
 from hari_lari_expense_tracking.interpret import Intent, Understanding
 from hari_lari_expense_tracking.pipeline import ExpensePipeline
 from hari_lari_expense_tracking.schema import (
@@ -321,6 +322,16 @@ async def test_a_sentence_reclassifies_the_whole_expense(telegram, settings, sto
     assert corrected["description"] == "kitchen knife"
     assert corrected["category_2"] == Category2.TOOLS_EQUIPMENT.value, "recategorised too"
     assert "kitchen knife" in corrected["comment"], "the correction shows in the sheet"
+
+
+@pytest.fixture(autouse=True)
+def _no_adjacency(monkeypatch):
+    """These tests are about answering a question, so they need one to be asked.
+
+    Message ids 1 and 2 are adjacent, which pairs them outright. Adjacency has
+    its own tests in test_recent_reconciliation.
+    """
+    monkeypatch.setattr(matching, "ADJACENT_MESSAGES", -1)
 
 
 async def asked_whether_two_are_one(telegram, settings, stores, interpreter=None):

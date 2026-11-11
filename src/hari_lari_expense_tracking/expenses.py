@@ -22,6 +22,11 @@ if TYPE_CHECKING:
     from .interpret import Part
 
 
+# Figures people quote come off bills rounded up to the thousand, so each part
+# may be that far from what it really cost.
+ROUNDING_IDR_PER_PART = 1_000
+
+
 @dataclass(frozen=True)
 class Share:
     """One part of a payment that covered more than one kind of expense."""
@@ -68,10 +73,23 @@ def divide(total_idr: int, parts: Sequence["Part"]) -> tuple[list[Share], str]:
 
     if stated != total_idr:
         short = total_idr - stated
+        allowance = ROUNDING_IDR_PER_PART * len(parts)
+        if abs(short) <= allowance:
+            # Figures quoted off bills rounded to the thousand are each up to
+            # 1 k out, so a gap this small is the rounding and not a mistake.
+            # The largest share absorbs it, where it is the smallest fraction
+            # of itself, so the rows still add up to the receipt exactly.
+            shares = [Share(part.amount_idr or 0, part.what) for part in parts]
+            largest = max(range(len(shares)), key=lambda i: shares[i].amount_idr)
+            adjusted = shares[largest].amount_idr + short
+            if adjusted > 0:
+                shares[largest] = Share(adjusted, shares[largest].what)
+                return shares, ""
         missing = "short by" if short > 0 else "over by"
         return [], (
             f"Those parts come to {_rupiah(stated)}, {missing} {_rupiah(abs(short))} "
-            f"against the {_rupiah(total_idr)} on the receipt."
+            f"against the {_rupiah(total_idr)} on the receipt. Rounding to the thousand "
+            f"explains up to {_rupiah(allowance)} here, and this is more than that."
         )
     return [Share(part.amount_idr or 0, part.what) for part in parts], ""
 
@@ -107,12 +125,15 @@ def build_expense(
     # not carry, so what it returns is a whole date or nothing. A bill cannot
     # have been written after it was photographed, though, so one dated later
     # than that is a misreading and the day it arrived is the better guess.
-    printed_on = incoming.parsed_date
+    printed_on = incoming.date_near(received_on)
     if printed_on is not None and not evidence.transfer and printed_on > received_on:
         printed_on = None
     expense_date = stated_on or printed_on or received_on
     if stated_on is not None:
         comment = _note(comment, DATE_GIVEN_BY_HAND)
+    elif printed_on is None and (misread := incoming.misread_date_note(received_on)):
+        # A date typed by hand needs no note: the printed one was not used.
+        comment = _note(comment, misread)
     return ExpenseRecord(
         expense_id=new_expense_id(expense_date, secrets.token_hex(3)),
         expense_date=expense_date,
@@ -143,6 +164,7 @@ def merge_evidence(
     message_url: str | None,
     recipients: RecipientBook,
     stated_on: date | None = None,
+    received_on: date | None = None,
 ) -> ExpenseRecord:
     """Add a second document to an expense we already hold.
 
@@ -195,8 +217,10 @@ def merge_evidence(
             if stated_on is not None:
                 updates["expense_date"] = stated_on
                 updates["comment"] = _note(existing.comment, DATE_GIVEN_BY_HAND)
-            elif incoming.parsed_date is not None:
-                updates["expense_date"] = incoming.parsed_date
+            elif (printed := incoming.date_near(received_on)) is not None:
+                updates["expense_date"] = printed
+            elif note := incoming.misread_date_note(received_on):
+                updates["comment"] = _note(existing.comment, note)
 
     return existing.model_copy(update=updates)
 
@@ -207,6 +231,7 @@ def settle_with_transfer(
     message_url: str | None,
     recipients: RecipientBook,
     stated_on: date | None = None,
+    received_on: date | None = None,
 ) -> ExpenseRecord:
     """One of several bills paid off by a single transfer.
 
@@ -214,8 +239,42 @@ def settle_with_transfer(
     the amount on each row must be left exactly as its own bill stated it.
     """
     merged = merge_evidence(
-        existing, incoming, DocumentType.TRANSFER_RECEIPT, message_url, recipients, stated_on
+        existing,
+        incoming,
+        DocumentType.TRANSFER_RECEIPT,
+        message_url,
+        recipients,
+        stated_on,
+        received_on,
     )
+    return merged.model_copy(
+        update={"comment": _note(merged.comment, "settled together with other bills")}
+    )
+
+
+def settle_with_early_transfer(
+    bill: ExpenseRecord, transfer: ExpenseRecord, recipients: RecipientBook
+) -> ExpenseRecord:
+    """A bill paid off by a transfer that was filed before the bill arrived.
+
+    The transfer's own row is what carries its evidence, so the bill takes it
+    over from there, and the amount stays exactly what the bill stated. The
+    transfer's date outranks the bill's, as it does when the order is the other
+    way round, but never a date a person typed on the bill.
+    """
+    updates: dict[str, object] = {
+        "transfer_sent": True,
+        "transfer_photo_url": transfer.transfer_photo_url,
+        "transfer_txn_id": bill.transfer_txn_id or transfer.transfer_txn_id,
+    }
+    paid_to = transfer.vendor
+    if paid_to != UNKNOWN and not any(recipients.same(paid_to, party) for party in bill.parties):
+        updates["reimbursed_to"] = paid_to
+    if not is_dated_by_hand(bill.comment) and transfer.expense_date is not None:
+        updates["expense_date"] = transfer.expense_date
+        if is_dated_by_hand(transfer.comment):
+            updates["comment"] = _note(bill.comment, DATE_GIVEN_BY_HAND)
+    merged = bill.model_copy(update=updates)
     return merged.model_copy(
         update={"comment": _note(merged.comment, "settled together with other bills")}
     )

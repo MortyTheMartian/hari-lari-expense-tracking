@@ -57,6 +57,31 @@ class PhotoSize(_Incoming):
     file_size: int | None = None
 
 
+class Document(_Incoming):
+    """A file sent as a file rather than as a compressed photo."""
+
+    file_id: str
+    file_unique_id: str
+    file_name: str | None = None
+    mime_type: str | None = None
+    file_size: int | None = None
+
+    @property
+    def is_readable(self) -> bool:
+        """Whether the classifier can read it: a PDF or an image."""
+        mime = (self.mime_type or "").lower()
+        if mime == "application/pdf" or mime in READABLE_IMAGE_TYPES:
+            return True
+        if mime and mime != "application/octet-stream":
+            return False
+        name = (self.file_name or "").lower()
+        return name.endswith(READABLE_EXTENSIONS)
+
+
+READABLE_IMAGE_TYPES = ("image/jpeg", "image/png", "image/webp", "image/gif")
+READABLE_EXTENSIONS = (".pdf", ".jpg", ".jpeg", ".png", ".webp", ".gif")
+
+
 class Message(_Incoming):
     message_id: int
     date: int = 0
@@ -65,6 +90,7 @@ class Message(_Incoming):
     text: str | None = None
     caption: str | None = None
     photo: list[PhotoSize] = Field(default_factory=list)
+    document: Document | None = None
     media_group_id: str | None = None
 
     # How an answer arrives: the question is asked in the group as a reply to
@@ -88,8 +114,19 @@ class Message(_Incoming):
 
     @property
     def largest_photo(self) -> PhotoSize | None:
-        """Telegram sends several sizes; the last is the largest it stored."""
+        """The file to read: a photo, or failing that a PDF/image sent as a file.
+
+        Telegram sends several photo sizes; the largest is chosen. A document
+        stands in for a photo everywhere downstream, since invoices often
+        arrive as PDFs.
+        """
         if not self.photo:
+            if self.document is not None and self.document.is_readable:
+                return PhotoSize(
+                    file_id=self.document.file_id,
+                    file_unique_id=self.document.file_unique_id,
+                    file_size=self.document.file_size,
+                )
             return None
         return max(self.photo, key=lambda p: (p.width * p.height, p.file_size or 0))
 

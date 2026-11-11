@@ -34,6 +34,7 @@ from .store import (
     JsonlMessageLog,
     MessageLog,
     MessageRecord,
+    latest_for,
     latest_open_questions,
     question_asked_as,
 )
@@ -468,6 +469,22 @@ class SheetsWorkbook:
             )
         self._write_row(tab, expense.row_number, self._row_values(expense, headers), len(headers))
 
+    def _delete_expense(self, expense: ExpenseRecord) -> None:
+        """Remove a row this service wrote, after checking it is the one meant.
+
+        Only ever called for `exp_` rows, which sit below the hand-kept history,
+        and checked by id because deleting shifts every row beneath it.
+        """
+        if expense.row_number is None or not is_ours(expense.expense_id):
+            raise ValueError(f"{expense.expense_id} cannot be deleted")
+        tab = self._tab(EXPENSES_TAB)
+        found = tab.cell(expense.row_number, 1).value
+        if (found or "").strip() != expense.expense_id:
+            raise ValueError(
+                f"row {expense.row_number} now holds {found!r}, not {expense.expense_id}"
+            )
+        tab.delete_rows(expense.row_number)
+
     @staticmethod
     def _write_row(tab: gspread.Worksheet, row: int, values: list[Any], width: int) -> None:
         last = gspread.utils.rowcol_to_a1(1, width).rstrip("1")
@@ -528,6 +545,9 @@ class SheetsWorkbook:
     def _question_asked_as(self, chat_id: int, question_message_id: int) -> MessageRecord | None:
         return question_asked_as(self._read_log(), chat_id, question_message_id)
 
+    def _latest_for(self, chat_id: int, message_id: int) -> MessageRecord | None:
+        return latest_for(self._read_log(), chat_id, message_id)
+
 
 class SheetsExpenseStore:
     """`ExpenseStore` over a `SheetsWorkbook`, off the event loop."""
@@ -543,6 +563,9 @@ class SheetsExpenseStore:
 
     async def update_expense(self, expense: ExpenseRecord) -> None:
         await asyncio.to_thread(self._workbook._update_expense, expense)
+
+    async def delete_expense(self, expense: ExpenseRecord) -> None:
+        await asyncio.to_thread(self._workbook._delete_expense, expense)
 
 
 class SheetsMessageLog:
@@ -566,6 +589,9 @@ class SheetsMessageLog:
         return await asyncio.to_thread(
             self._workbook._question_asked_as, chat_id, question_message_id
         )
+
+    async def latest_for(self, chat_id: int, message_id: int) -> MessageRecord | None:
+        return await asyncio.to_thread(self._workbook._latest_for, chat_id, message_id)
 
 
 def service_account_email(settings: Settings) -> str | None:

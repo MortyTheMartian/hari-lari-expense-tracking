@@ -177,7 +177,10 @@ Set `intent` to one of:
   with one entry per share. A share they describe as the rest, the remainder, sisanya or
   what is left gets a null `amount_idr`, and the amount is worked out from the total; at
   most one share may be left that way. Two shares at the least, or there is nothing to
-  divide.
+  divide. A list of amounts each naming a shop or a bill ("260k Restoware, 99k toko 39,
+  136k Dapur Prima") in answer to a transfer is NOT a split: it says which bills the
+  transfer paid. Use "agrees" for that, with `parts` empty. A split divides one payment
+  by what it was for ("4jt for the cook, the rest for the builder"), not by whose bill.
 - "unclear": it could be more than one of the above, it answers a question that was not
   asked, or it is not an answer at all. Someone talking to another person in the group is
   not answering you.

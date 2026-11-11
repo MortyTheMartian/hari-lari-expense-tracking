@@ -8,6 +8,7 @@ message Telegram delivers twice never reaches it either.
 
 import asyncio
 import logging
+import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -15,9 +16,16 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
-from .classifier import ClassificationResult
+from .classifier import ClassificationResult, extension_for
 from .config import Settings
-from .expenses import Share, build_expense, divide, merge_evidence, settle_with_transfer
+from .expenses import (
+    Share,
+    build_expense,
+    divide,
+    merge_evidence,
+    settle_with_early_transfer,
+    settle_with_transfer,
+)
 from .interpret import (
     Intent,
     Interpretation,
@@ -25,11 +33,11 @@ from .interpret import (
     OpenQuestion,
     Understanding,
 )
-from .matching import Match, MatchKind, find_match
+from .matching import Match, MatchKind, find_early_transfer, find_match
 from .pricing import Usage
 from .prompt import correction_caption, share_caption
 from .recipients import RecipientBook
-from .replies import Answer, Reply, find_date, parse_reply, what_went_wrong
+from .replies import Answer, Reply, find_amounts, find_date, parse_reply, what_went_wrong
 from .schema import (
     LOCAL_TZ,
     SHARE_OF_A_PAYMENT,
@@ -39,6 +47,7 @@ from .schema import (
     DocumentType,
     ExpenseRecord,
     MessageKind,
+    round_up_to_k_idr,
 )
 from .sheets import telegram_message_url
 from .store import ExpenseStore, MessageLog, MessageRecord
@@ -71,6 +80,11 @@ def _what_to_reply(verdict: Classification, match: Match | None = None) -> str:
             "How should I divide it? Reply with the parts, for example "
             f"'{_a_plausible_share(verdict.expense.amount)} for the first, the rest for "
             "the other', or 'ok' to file it whole as read."
+        )
+    if verdict.more_expenses:
+        return (
+            f"Reply 'ok' to file all {len(verdict.expenses)} orders as read, or say which "
+            "order is wrong and what its total is."
         )
     if match is not None and match.missing_k is not None:
         return (
@@ -278,6 +292,15 @@ def _evidence_held(expense: ExpenseRecord) -> str:
     return "transfer only"
 
 
+# Typed text counts as a loose follow-up only when it is this short and sent
+# within this many message numbers of a filed receipt (the bot's own replies
+# take numbers too).
+LOOSE_TEXT_WORDS = 15
+LOOSE_LOOKBACK = 4
+_TALKS_ABOUT_A_RECEIPT = re.compile(
+    r"\b(bill|nota|transfer|receipt|duplicate|previous|belongs?|same)\b", re.IGNORECASE
+)
+
 Classifier = Callable[[bytes | None, str], Awaitable[ClassificationResult]]
 
 
@@ -364,7 +387,21 @@ class ExpensePipeline:
             if answered is not None:
                 return answered
 
+        if message.largest_photo is None and message.document is not None:
+            name = message.document.file_name or "that file"
+            await self._say_in_group(
+                message,
+                f"I can only read photos, images and PDFs, so I could not use {name}. "
+                "Please send it as a PDF or a photo.",
+            )
+            return await self._remember(
+                message, Action.IGNORED, f"unsupported file type: {message.document.mime_type}"
+            )
+
         if not self._is_candidate(message):
+            nudged = await self._loose_follow_up(message)
+            if nudged is not None:
+                return nudged
             return await self._remember(message, Action.IGNORED, "no photo and no /expense command")
 
         image = await self._fetch_photo(message)
@@ -410,6 +447,15 @@ class ExpensePipeline:
                 f"{self._settings.confidence_threshold:.2f}",
             )
 
+        if verdict.amount_in_doubt:
+            return await self._ask_human(
+                message,
+                result,
+                photo_path,
+                "the total is in doubt: it is written over, amended, or disagrees with "
+                "the printed figures",
+            )
+
         if self._expenses is None:
             return await self._remember(
                 message,
@@ -439,13 +485,22 @@ class ExpensePipeline:
         """
         incoming = result.classification.expense
         assert incoming is not None  # guaranteed by the Classification validator
+        if result.classification.more_expenses:
+            return await self._file_orders(message, result, photo_path, comment, confirmed)
         document_type = result.classification.document_type
         url = telegram_message_url(message.chat.id, message.message_id)
         stated_on = find_date(message.body, message.received_on)
 
         existing = await self._expenses.load_expenses()
         match = find_match(
-            incoming, document_type, existing, self._recipients, message.received_on, stated_on
+            incoming,
+            document_type,
+            existing,
+            self._recipients,
+            message.received_on,
+            stated_on,
+            caption=message.body,
+            message_number=message.message_id,
         )
 
         if match.kind is MatchKind.DUPLICATE:
@@ -469,7 +524,13 @@ class ExpensePipeline:
         # a second time would have added the whole 7,000,000 twice over. A
         # payment that is sent twice is likeliest to be one that was asked
         # about, since being asked about is what makes someone send it again.
-        if result.classification.covers_several and not confirmed:
+        #
+        # And only when the payment would become a new row. One that settles
+        # or completes rows already in the books takes its categories from them,
+        # so what the caption mentions is beside the point, and the flag is the
+        # classifier's to get wrong: a bulk reimbursement worded "equipment and
+        # ingredients" was held as a question while five bills it paid waited.
+        if result.classification.covers_several and not confirmed and match.kind is MatchKind.NEW:
             return await self._ask_human(
                 message,
                 result,
@@ -505,10 +566,14 @@ class ExpensePipeline:
                 message, result, photo_path, match.reason, match=match, message_url=url
             )
 
-        if match.kind is MatchKind.SETTLE_MANY:
+        if match.kind is MatchKind.SETTLE_MANY or (
+            match.kind is MatchKind.ASK and match.settles_together
+        ):
             for candidate in match.candidates:
                 await self._expenses.update_expense(
-                    settle_with_transfer(candidate, incoming, url, self._recipients, stated_on)
+                    settle_with_transfer(
+                        candidate, incoming, url, self._recipients, stated_on, message.received_on
+                    )
                 )
             return await self._remember(
                 message,
@@ -526,7 +591,13 @@ class ExpensePipeline:
         merging = match.expense if match.kind in (MatchKind.ENRICH, MatchKind.ASK) else None
         if merging is not None:
             merged = merge_evidence(
-                merging, incoming, document_type, url, self._recipients, stated_on
+                merging,
+                incoming,
+                document_type,
+                url,
+                self._recipients,
+                stated_on,
+                message.received_on,
             )
             await self._expenses.update_expense(merged)
             return await self._remember(
@@ -554,14 +625,151 @@ class ExpensePipeline:
             stated_on=stated_on,
         )
         await self._expenses.append_expense(created)
+        detail = f"{created.expense_id}: {created.amount_k_idr} k IDR to {created.vendor}"
+        if document_type is DocumentType.BILL:
+            detail += await self._settle_early_transfer([created], message)
         return await self._remember(
             message,
             Action.CREATED_EXPENSE,
-            f"{created.expense_id}: {created.amount_k_idr} k IDR to {created.vendor}",
+            detail,
             photo_path,
             result=result,
             expense_id=created.expense_id,
             message_url=url,
+        )
+
+    async def _file_orders(
+        self,
+        message: Message,
+        result: ClassificationResult,
+        photo_path: str | None,
+        comment: str,
+        confirmed: bool,
+    ) -> Outcome:
+        """One photo of a marketplace page, filed as one bill per seller order.
+
+        Every order is matched on its own, as a bill photographed alone would
+        be, and the whole photo is logged once, with the whole reading, so that
+        an answer or a correction sees all the orders. Matching is done for all
+        of them before anything is written, because a question about one order
+        is a question about the photo and must not leave the others half filed.
+        """
+        verdict = result.classification
+        orders = verdict.expenses
+        url = telegram_message_url(message.chat.id, message.message_id)
+        stated_on = find_date(message.body, message.received_on)
+
+        existing = await self._expenses.load_expenses()
+        matches = [
+            find_match(
+                order,
+                DocumentType.BILL,
+                existing,
+                self._recipients,
+                message.received_on,
+                stated_on,
+                caption=message.body,
+                message_number=message.message_id,
+            )
+            for order in orders
+        ]
+        if not confirmed:
+            for order, match in zip(orders, matches, strict=True):
+                if match.kind is MatchKind.ASK:
+                    return await self._ask_human(
+                        message,
+                        result,
+                        photo_path,
+                        f"{order.recipient or 'one order'}: {match.reason}",
+                        match=match,
+                        message_url=url,
+                    )
+
+        used: set[str] = set()
+        created: list[ExpenseRecord] = []
+        details: list[str] = []
+        for order, match in zip(orders, matches, strict=True):
+            target = match.expense if match.kind in (MatchKind.ENRICH, MatchKind.ASK) else None
+            if target is not None and target.expense_id not in used:
+                used.add(target.expense_id)
+                row = merge_evidence(
+                    target,
+                    order,
+                    DocumentType.BILL,
+                    url,
+                    self._recipients,
+                    stated_on,
+                    message.received_on,
+                )
+                await self._expenses.update_expense(row)
+                details.append(
+                    f"{row.expense_id}: {row.amount_k_idr} k IDR to {row.vendor} (merged)"
+                )
+                continue
+            row = build_expense(
+                order,
+                DocumentType.BILL,
+                self._recipients,
+                message_url=url,
+                received_on=message.received_on,
+                comment=comment,
+                stated_on=stated_on,
+            )
+            await self._expenses.append_expense(row)
+            created.append(row)
+            details.append(f"{row.expense_id}: {row.amount_k_idr} k IDR to {row.vendor}")
+
+        detail = f"{len(orders)} orders, " + "; ".join(details)
+        detail += await self._settle_early_transfer(created, message)
+        return await self._remember(
+            message,
+            Action.CREATED_EXPENSE if created else Action.ENRICHED_EXPENSE,
+            detail,
+            photo_path,
+            result=result,
+            expense_id=created[0].expense_id if created else next(iter(used)),
+            message_url=url,
+        )
+
+    async def _settle_early_transfer(self, arrived: list[ExpenseRecord], message: Message) -> str:
+        """Pair freshly filed bills with a transfer that was sent before them.
+
+        Returns a sentence to append to what was done, or nothing. The transfer
+        was filed as an expense of its own when it arrived, since no bill
+        existed to settle; once its bills are in, that row is the batch counted
+        a second time, so each bill takes its evidence and the row goes.
+        """
+        if not arrived:
+            return ""
+        existing = await self._expenses.load_expenses()
+        early = find_early_transfer(arrived, existing, self._recipients)
+        if early is None:
+            return ""
+        for bill in early.bills:
+            await self._expenses.update_expense(
+                settle_with_early_transfer(bill, early.transfer, self._recipients)
+            )
+        # Last, because deleting a sheet row moves every row beneath it and the
+        # updates above go by row number.
+        await self._expenses.delete_expense(early.transfer)
+
+        ids = ", ".join(bill.expense_id for bill in early.bills)
+        record = await self._record_at(early.transfer.transfer_photo_url, message.chat.id)
+        verdict = _stored_verdict(record) if record is not None else None
+        if record is not None and verdict is not None:
+            await self._remember(
+                _message_from(record),
+                Action.SETTLED_MANY,
+                f"settled {len(early.bills)} bills that arrived after it: {ids}",
+                record.photo_path,
+                result=ClassificationResult(verdict, Usage(self._model_name(), 0, 0, 0, 0)),
+                expense_id=early.bills[0].expense_id,
+                message_url=record.message_url,
+            )
+        return (
+            f"; settled by the earlier transfer {early.transfer.expense_id} "
+            f"({early.transfer.amount_k_idr} k IDR), whose row is replaced by "
+            f"these {len(early.bills)}"
         )
 
     async def _report_migration(self, message: Message, was: int, now: int) -> Outcome:
@@ -621,6 +829,12 @@ class ExpensePipeline:
             )
         except Exception:
             log.exception("could not ask the group about message %s", message.message_id)
+            # Otherwise nobody learns the group was never told: a refused split
+            # timed out here and the person who typed it saw only silence.
+            await self._tell_owner(
+                f"I could not reach the group about message {message.message_id}, so "
+                f"it never saw this reply: {text}"
+            )
             return None
         return sent.message_id
 
@@ -667,11 +881,17 @@ class ExpensePipeline:
         if not message.body:
             return None
         questions = await self._open_questions()
+        targeted = await self._filed_receipt_replied_to(message, questions)
+        if targeted is not None:
+            # Replying to a receipt that is already in the books reopens it: it
+            # is listed with the waiting questions so the answer is read against
+            # it, and its row is withdrawn only once the answer is understood.
+            questions = [targeted, *questions]
         stale = await self._already_settled(message, questions)
         if stale is not None:
             return stale
         if not questions:
-            return await self._nothing_waiting(message)
+            return await self._loose_follow_up(message) or await self._nothing_waiting(message)
 
         asked, intent, amount = await self._understand(message, questions)
         if asked is None:
@@ -708,7 +928,26 @@ class ExpensePipeline:
                 message, Action.IGNORED, f"{message.sender_label} says this is not an expense"
             )
 
+        if targeted is not None and asked.key == targeted.key:
+            if intent is Intent.AGREES:
+                await self._say_in_group(
+                    message, f"That one is already filed as {targeted.detail}. Nothing changed."
+                )
+                return await self._remember(
+                    message, Action.IGNORED, "agreement with a receipt that is already filed"
+                )
+            await self._withdraw(targeted)
+
         receipt = _message_from(asked)
+
+        if intent is Intent.SPLITS_THE_EXPENSE and await self._lists_the_open_bills(
+            receipt, verdict
+        ):
+            # "260k Restoware, 99k Toko 39, ..." names bills already in the
+            # books. That is "this pays these", not a division, and dividing it
+            # demands the parts equal the receipt to the rupiah, which bills
+            # rounded up to the thousand never do.
+            intent = Intent.AGREES
 
         if intent is Intent.SPLITS_THE_EXPENSE:
             return await self._split(message, asked, verdict)
@@ -723,6 +962,18 @@ class ExpensePipeline:
             corrected = await self._read_again(asked, message.body)
             if corrected is not None and corrected.classification.expense is None:
                 return await self._ask_again(message, asked, corrected)
+        if corrected is None and verdict.more_expenses and amount is not None:
+            # One figure cannot say which of several orders it corrects, and
+            # guessing would rewrite a different seller's total.
+            await self._say_in_group(
+                message,
+                f"That photo holds {len(verdict.expenses)} seller orders, so I cannot tell "
+                "which one that total is for. Say which order and its total, for example "
+                "'the Rosce one is 109k', or 'ok' to file them as read.",
+            )
+            return await self._remember(
+                message, Action.IGNORED, "a single total cannot correct a photo of several orders"
+            )
         if corrected is None:
             corrected = ClassificationResult(
                 _with_amount(verdict, amount, message.body),
@@ -755,6 +1006,164 @@ class ExpensePipeline:
         await self._say_in_group(message, _confirmation(outcome, settled))
         await self._tell_owner(_answer_notice(message, asked, outcome.detail))
         return outcome
+
+    async def _lists_the_open_bills(self, receipt: Message, verdict: Classification) -> bool:
+        """Whether the shares someone listed are the unpaid bills this transfer settles.
+
+        Judged by what is in the books and not by how the answer was worded:
+        matching must settle exactly these rows, and every listed figure must
+        be one of their amounts. A genuine division of a payment that happens
+        to settle nothing is left to be divided.
+        """
+        parts = self._last_interpretation.understanding.parts if self._last_interpretation else []
+        incoming = verdict.expense
+        if self._expenses is None or incoming is None or len(parts) < 2:
+            return False
+        if any(part.amount_idr is None for part in parts):
+            return False
+        match = find_match(
+            incoming,
+            verdict.document_type,
+            await self._expenses.load_expenses(),
+            self._recipients,
+            receipt.received_on,
+            find_date(receipt.body, receipt.received_on),
+            caption=receipt.body,
+            message_number=receipt.message_id,
+        )
+        if match.kind is not MatchKind.SETTLE_MANY and not (
+            match.kind is MatchKind.ASK and match.settles_together
+        ):
+            return False
+        listed = sorted(round_up_to_k_idr(part.amount_idr or 0) for part in parts)
+        return listed == sorted(row.amount_k_idr for row in match.candidates)
+
+    async def _loose_follow_up(self, message: Message) -> Outcome | None:
+        """Short text typed right after a filed receipt, with no reply gesture.
+
+        "This was the bill to the previous transfer receipt" and "123k" are
+        corrections, but nothing says which receipt they are about, and a figure
+        applied to the wrong row rewrites the books. So the text is not acted
+        on; the group is told it was not used and how to make it count, which
+        is better than the silence that left three messages looking accepted.
+        Only fires for a short message that quotes an amount or talks about a
+        bill or transfer, so ordinary chat in the group is left alone.
+        """
+        body = message.body.strip()
+        if (
+            self._expenses is None
+            or not body
+            or message.reply_to_message is not None
+            or len(body.split()) > LOOSE_TEXT_WORDS
+            or not (find_amounts(body) or _TALKS_ABOUT_A_RECEIPT.search(body))
+        ):
+            return None
+        filed = (
+            Action.CREATED_EXPENSE,
+            Action.ENRICHED_EXPENSE,
+            Action.SETTLED_MANY,
+            Action.DUPLICATE_EXPENSE,
+        )
+        for back in range(1, LOOSE_LOOKBACK + 1):
+            try:
+                record = await self._log.latest_for(message.chat.id, message.message_id - back)
+            except Exception:
+                log.exception("could not look back from message %s", message.message_id)
+                return None
+            if record is not None and record.has_photo and record.action in filed:
+                await self._say_in_group(
+                    message,
+                    "I did not use that, because it is not a reply to anything and I cannot "
+                    f"tell which receipt it is about (the last one filed was: {record.detail}). "
+                    "Reply directly to the photo you mean (long-press it, then Reply) and say "
+                    "what is wrong, for example the right total, or that it is the bill for "
+                    "the transfer above.",
+                )
+                return await self._remember(
+                    message,
+                    Action.IGNORED,
+                    f"loose text after the filed receipt {record.message_id}; "
+                    "asked to reply to the receipt itself",
+                )
+        return None
+
+    async def _filed_receipt_replied_to(
+        self, message: Message, questions: list[MessageRecord]
+    ) -> MessageRecord | None:
+        """A receipt already in the books that this message is a reply to.
+
+        This is how a mistake is fixed after the question is long gone: reply to
+        the original photo and say what is wrong. None when the reply points at
+        a question bubble, a receipt still being asked about, or anything the
+        bot did not file.
+        """
+        replied_to = message.reply_to_message
+        if replied_to is None or self._expenses is None:
+            return None
+        key = (message.chat.id, replied_to.message_id)
+        if any(question.key == key for question in questions):
+            return None
+        try:
+            record = await self._log.latest_for(*key)
+        except Exception:
+            log.exception("could not look up the receipt %s replied to", replied_to.message_id)
+            return None
+        filed = (
+            Action.CREATED_EXPENSE,
+            Action.ENRICHED_EXPENSE,
+            Action.SETTLED_MANY,
+            Action.DUPLICATE_EXPENSE,
+        )
+        if record is None or record.action not in filed or _stored_verdict(record) is None:
+            return None
+        return record
+
+    async def _withdraw(self, record: MessageRecord) -> None:
+        """Take one receipt's evidence back out of the books.
+
+        A row may hold this receipt next to another one, and the fields they
+        gave it are mixed together, so the row cannot be unpicked. It is deleted
+        and the other receipts that backed it are filed again from their stored
+        readings, which costs nothing and leaves each one alone in the books
+        until the corrected receipt is filed and matched afresh.
+        """
+        assert self._expenses is not None
+        url = telegram_message_url(record.chat_id, record.message_id)
+        rows = [
+            row
+            for row in await self._expenses.load_expenses()
+            if url in (row.bill_photo_url, row.transfer_photo_url)
+        ]
+        others: list[MessageRecord] = []
+        # Bottom first: deleting a sheet row moves the ones beneath it up.
+        rows.sort(key=lambda row: row.row_number or 0, reverse=True)
+        for row in rows:
+            await self._expenses.delete_expense(row)
+            for other_url in (row.bill_photo_url, row.transfer_photo_url):
+                other = await self._record_at(other_url, record.chat_id)
+                if other is not None and other.key != record.key:
+                    others.append(other)
+        refiled: set[tuple[int, int]] = set()
+        for other in others:
+            verdict = _stored_verdict(other)
+            if other.key in refiled or verdict is None or verdict.expense is None:
+                continue
+            refiled.add(other.key)
+            await self._file_expense(
+                _message_from(other),
+                ClassificationResult(verdict, Usage(self._model_name(), 0, 0, 0, 0)),
+                other.photo_path,
+                confirmed=True,
+            )
+
+    async def _record_at(self, url: str | None, chat_id: int) -> MessageRecord | None:
+        """The log record for a message link, if it is in this chat."""
+        if not url:
+            return None
+        tail = url.rstrip("/").rsplit("/", 1)[-1]
+        if not tail.isdigit() or f"/{str(chat_id).removeprefix('-100')}/" not in url:
+            return None
+        return await self._log.latest_for(chat_id, int(tail))
 
     async def _understand(
         self, message: Message, questions: list[MessageRecord]
@@ -859,7 +1268,13 @@ class ExpensePipeline:
         """The open question a reply points at, by way of the receipt it named."""
         asked = await self._asked_as(message)
         if asked is None:
-            return None
+            # Replying to the receipt itself rather than to the bubble the bot
+            # put under it is just as clear about which one is meant.
+            replied_to = message.reply_to_message
+            if replied_to is None:
+                return None
+            key = (message.chat.id, replied_to.message_id)
+            return next((question for question in questions if question.key == key), None)
         return next((question for question in questions if question.key == asked.key), None)
 
     async def _already_settled(
@@ -1197,7 +1612,14 @@ class ExpensePipeline:
             f"Why: {why}.",
             f"What I saw: {verdict.note}",
         ]
-        if verdict.expense is not None:
+        if verdict.more_expenses:
+            lines += ["", f"{len(verdict.expenses)} seller orders on this photo:"]
+            for order in verdict.expenses:
+                lines.append(
+                    f"  {order.amount:,.0f} {order.currency.value}  "
+                    f"{order.recipient or 'not legible'}  ({order.description})"
+                )
+        elif verdict.expense is not None:
             expense = verdict.expense
             lines += [
                 "",
@@ -1283,7 +1705,8 @@ class ExpensePipeline:
             return None
         directory: Path = self._settings.photo_dir
         directory.mkdir(parents=True, exist_ok=True)
-        path = directory / f"{message.chat.id}_{message.message_id}_{photo.file_unique_id}.jpg"
+        suffix = extension_for(image)
+        path = directory / f"{message.chat.id}_{message.message_id}_{photo.file_unique_id}{suffix}"
         path.write_bytes(image)
         return str(path)
 

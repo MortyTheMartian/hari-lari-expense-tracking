@@ -32,6 +32,36 @@ NO_PHOTO_NOTE = "Text-only message, nothing to read."
 RETRY_CEILING = 16_000
 
 
+def sniff_mime(data: bytes) -> str:
+    """What the bytes are, judged by their header rather than a filename.
+
+    Telegram photos are always JPEG, but files sent as documents may be PDFs
+    or other image formats. Unknown content is treated as JPEG, as before.
+    """
+    if data.startswith(b"%PDF"):
+        return "application/pdf"
+    if data.startswith(b"\x89PNG"):
+        return "image/png"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    if data[:3] == b"GIF":
+        return "image/gif"
+    return "image/jpeg"
+
+
+_EXTENSIONS = {
+    "application/pdf": ".pdf",
+    "image/png": ".png",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+    "image/jpeg": ".jpg",
+}
+
+
+def extension_for(data: bytes) -> str:
+    return _EXTENSIONS[sniff_mime(data)]
+
+
 @dataclass(frozen=True)
 class ClassificationResult:
     classification: Classification
@@ -94,13 +124,23 @@ class OpenAIClassifier:
         ]
         if image is not None:
             encoded = base64.b64encode(image).decode("ascii")
-            content.append(
-                {
-                    "type": "input_image",
-                    "image_url": f"data:image/jpeg;base64,{encoded}",
-                    "detail": "high",
-                }
-            )
+            mime = sniff_mime(image)
+            if mime == "application/pdf":
+                content.append(
+                    {
+                        "type": "input_file",
+                        "filename": "document.pdf",
+                        "file_data": f"data:application/pdf;base64,{encoded}",
+                    }
+                )
+            else:
+                content.append(
+                    {
+                        "type": "input_image",
+                        "image_url": f"data:{mime};base64,{encoded}",
+                        "detail": "high",
+                    }
+                )
 
         response = await self._client.responses.parse(
             model=self._model,

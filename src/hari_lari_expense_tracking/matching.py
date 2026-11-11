@@ -19,8 +19,16 @@ from datetime import date, timedelta
 from enum import StrEnum
 from itertools import combinations
 
+from .categories import _SHARED, Category2
 from .recipients import RecipientBook
-from .schema import DocumentType, ExpenseRecord, ExtractedExpense, round_up_to_k_idr
+from .schema import (
+    DocumentType,
+    ExpenseRecord,
+    ExtractedExpense,
+    is_dated_by_hand,
+    is_ours,
+    round_up_to_k_idr,
+)
 
 DATE_WINDOW = timedelta(days=7)
 
@@ -50,6 +58,17 @@ _TXN_NOISE = re.compile(r"[^A-Za-z0-9]+")
 # the number of subsets grows fast and a coincidental sum becomes likelier the
 # more of them there are to choose from.
 MAX_BILLS_PER_TRANSFER = 6
+
+# Extra leniency for a bulk reimbursement, in thousandths of the transfer. 0.4%
+# is about 4 k on a transfer of a million: enough for a fee or voucher drift,
+# too little to make unrelated bills add up by chance.
+BULK_SLACK_PER_MILLE = 4
+
+# A batch is bought over several days and reimbursed whenever someone gets
+# round to it, and a marketplace page dates its bill by a ship-by day or by the
+# day the screenshot was sent rather than by the order. Bills in a batch are
+# therefore looked for much further from the transfer than a single bill is.
+BATCH_WINDOW = timedelta(days=14)
 MAX_UNPAID_CONSIDERED = 16
 
 # When no combination of unpaid bills adds up to a transfer, the unpaid bills
@@ -59,6 +78,22 @@ MAX_UNPAID_CONSIDERED = 16
 # least this much of the transfer: a transfer ten times the size of one stray
 # unpaid bill is simply unrelated, and asking about it is noise.
 BATCH_SHARE = 0.5
+
+# A combination of this many bills or fewer gets no bulk slack at all, only the
+# rounding that n bills genuinely carry. The slack exists for batches of five
+# or six marketplace orders; for two bills a gap of 3 k is a coincidence, not a
+# fee. 180 k + 297 k = 477 k once passed for a 474 k transfer.
+SMALL_COMBINATION = 2
+
+# When a person typed the day a bill's transfer happened, a transfer dated
+# further from it than this is a different payment.
+STATED_DATE_TOLERANCE = timedelta(days=1)
+
+# Words that say nothing about what was bought.
+_FILLER = frozenset(
+    {"bill", "transfer", "payment", "paid", "receipt", "reimbursement", "for", "and", "the"}
+)
+_WORD = re.compile(r"[a-z]{4,}")
 
 
 class MatchKind(StrEnum):
@@ -82,6 +117,14 @@ class Match:
     # that asking for it does not depend on matching a sentence.
     missing_k: int | None = None
 
+    # Set on a question that proposes settling `candidates` together, so a yes
+    # means exactly that rather than filing the transfer as a row of its own.
+    settles_together: bool = False
+
+    # Set when the pair was made because the two documents arrived one right
+    # after the other, which outranks a date or name that disagrees.
+    adjacent: bool = False
+
 
 def normalise_txn(txn_id: str | None) -> str:
     """Punctuation and spacing vary between screenshots of the same reference."""
@@ -98,9 +141,62 @@ def _sums_to(total: int, transfer_k: int, bills: int) -> bool:
     transfer does not, always upwards. The real batch of five came to 982 k
     against a transfer of 980 k with every figure read correctly, so a fixed
     tolerance of 2 admitted it only by luck and a sixth bill would have missed.
+
+    A bulk reimbursement is also looser than one bill in the other direction.
+    It is typed or rounded by a person, may carry a bank or virtual-account fee,
+    and marketplace totals shift by a few rupiah with vouchers. So a small
+    share of the transfer is allowed on top, on either side. This is safe only
+    because a match still needs exactly one combination to fit.
     """
-    gap = total - transfer_k
-    return -TOLERANCE_K_IDR <= gap <= bills + TOLERANCE_K_IDR
+    if bills <= SMALL_COMBINATION:
+        slack = bills
+    else:
+        slack = bills + TOLERANCE_K_IDR + -(-transfer_k * BULK_SLACK_PER_MILLE // 1000)
+    return abs(total - transfer_k) <= slack
+
+
+def _words(text: str) -> set[str]:
+    return set(_WORD.findall(text.casefold())) - _FILLER
+
+
+def _linked(
+    bill: ExpenseRecord,
+    *,
+    payee: str,
+    category_2: Category2,
+    description: str,
+    recipients: RecipientBook,
+) -> bool:
+    """Whether a transfer plausibly pays this bill, beyond the amounts adding up.
+
+    Any one of: the payee is a name on the bill, the transfer is categorised the
+    same as the bill (a category shared by every kind of spend says nothing), or
+    their descriptions share a word. A dairy wholesaler's "Fresh milk" is not
+    linked to building materials by any of them.
+    """
+    if any(recipients.same(payee, party) for party in bill.parties):
+        return True
+    if category_2 == bill.category_2 and category_2 not in _SHARED:
+        return True
+    return bool(_words(description) & _words(f"{bill.description} {bill.vendor}"))
+
+
+def _has_exact_transfer(
+    bill: ExpenseRecord, rows: Sequence[ExpenseRecord], besides: str | None = None
+) -> bool:
+    """A transfer-only row of exactly this bill's amount sits near it.
+
+    That is the likelier payment for the bill, whether it came before or after,
+    so the bill is not drawn into a combination.
+    """
+    return any(
+        row.expense_id not in (bill.expense_id, besides)
+        and row.has_transfer
+        and not row.has_bill
+        and row.amount_k_idr == bill.amount_k_idr
+        and _within_window(row.expense_date, bill.expense_date, BATCH_WINDOW)
+        for row in rows
+    )
 
 
 def _amount_k(incoming: ExtractedExpense) -> int | None:
@@ -122,6 +218,8 @@ def find_match(
     recipients: RecipientBook,
     received_on: date | None = None,
     stated_on: date | None = None,
+    caption: str = "",
+    message_number: int | None = None,
 ) -> Match:
     incoming_k = _amount_k(incoming)
 
@@ -133,7 +231,10 @@ def find_match(
     # A day typed beside the photo comes first, as it does on the row. A
     # receipt re-sent a fortnight late with its real date in the caption has
     # to be weighed against the transfers of that fortnight, not of today.
-    incoming_date = stated_on or incoming.parsed_date or received_on
+    #
+    # A date years from the day it was sent is a misreading (2022 for 2026), so
+    # it counts for nothing and the day it was sent applies.
+    incoming_date = stated_on or incoming.date_near(received_on) or received_on
 
     # The transaction id on a transfer receipt identifies the payment itself, so
     # it settles the question outright. This is the case the spreadsheet's
@@ -187,7 +288,13 @@ def find_match(
     if document_type is DocumentType.TRANSFER_RECEIPT:
         decision = (
             _match_transfer(equal, agreeing)
-            or _match_several_bills(incoming_k, nearby)
+            or _match_several_bills(
+                incoming_k,
+                _within_batch_window(existing, incoming_date),
+                incoming,
+                recipients,
+                existing,
+            )
             or _transfer_overshoots_the_bills(incoming_k, nearby)
         )
     elif document_type is DocumentType.BILL:
@@ -199,6 +306,31 @@ def find_match(
         decision = _the_other_half_further_off(
             incoming_k, incoming_date, document_type, existing, nearby
         )
+
+    # The messages just before this one are the strongest evidence of what it
+    # pairs with, stronger than a date or a name that may have been misread.
+    # Tried after the date windows, and allowed to firm up their question.
+    recent = _recent_decision(
+        incoming,
+        incoming_k,
+        incoming_date,
+        document_type,
+        existing,
+        recipients,
+        caption,
+        message_number,
+    )
+    if recent is not None and (
+        decision is None
+        or (recent.adjacent and decision.kind is MatchKind.ASK)
+        or (
+            decision.kind is MatchKind.ASK
+            and recent.kind in (MatchKind.ENRICH, MatchKind.ASK)
+            and decision.expense is not None
+            and decision.expense is recent.expense
+        )
+    ):
+        decision = recent
     if decision is not None:
         return decision
 
@@ -223,7 +355,189 @@ def find_match(
     return Match(MatchKind.NEW, "nothing on file matches this amount and date")
 
 
-def _match_several_bills(incoming_k: int, nearby: Sequence[ExpenseRecord]) -> Match | None:
+# The sending pattern is a bill and its transfer one after the other, so the
+# counterpart of a new document is among the last few messages. A bulk
+# reimbursement is up to MAX_BILLS_PER_TRANSFER bills and the transfer, and each
+# bill may bring a bot reply and an answer, so six bills take about twenty
+# message numbers. Telegram numbers every message in the group, chatter and
+# the bot's own replies included, so this is "the last twenty messages" and
+# needs no clock. Further back than that, dates and names have to carry it.
+RECENT_MESSAGES = 20
+
+# Forwarded one right after the other is how these documents actually arrive,
+# and in practice the document sent just before this one, with the same amount
+# and the opposite kind, is its pair in all but a percent or two of cases. So
+# that is enough to pair them outright, with no name, caption or category to
+# corroborate it. Six message numbers is "the last few": a bot reply or a bit of
+# chatter may sit between the two, a bill or two more may not.
+ADJACENT_MESSAGES = 6
+
+
+def _latest_message(row: ExpenseRecord) -> int:
+    return max(_message_number(row.bill_photo_url), _message_number(row.transfer_photo_url))
+
+
+def _is_recent(row: ExpenseRecord, message_number: int | None) -> bool:
+    latest = _latest_message(row)
+    if message_number is None or not latest or latest == message_number:
+        return False
+    return abs(message_number - latest) <= RECENT_MESSAGES
+
+
+def _caption_names(caption: str, party: str, recipients: RecipientBook) -> bool:
+    """Whether a caption such as "Bill for I Wayan Test" names this party."""
+    words = normalise_words(caption)
+    for start in range(len(words)):
+        for stop in range(start + 1, min(start + 6, len(words)) + 1):
+            span = " ".join(words[start:stop])
+            if len(span) >= 4 and recipients.same(span, party):
+                return True
+    return False
+
+
+def normalise_words(text: str) -> list[str]:
+    return re.sub(r"[^\w\s]+", " ", text).casefold().split()
+
+
+def _reasons_related(
+    row: ExpenseRecord,
+    incoming: ExtractedExpense,
+    caption: str,
+    recipients: RecipientBook,
+) -> list[str]:
+    """What, beyond the amount, ties a recent row to the document in hand."""
+    reasons: list[str] = []
+    if any(_caption_names(caption, party, recipients) for party in row.parties):
+        reasons.append("the caption names its payee")
+    if any(recipients.same(incoming.recipient, party) for party in row.parties):
+        reasons.append("same recipient")
+    if incoming.category_2 == row.category_2 and incoming.category_2 not in _SHARED:
+        reasons.append("same category")
+    if _words(incoming.description) & _words(f"{row.description} {row.vendor}"):
+        reasons.append("related description")
+    return reasons
+
+
+def _recent_decision(
+    incoming: ExtractedExpense,
+    incoming_k: int,
+    incoming_date: date | None,
+    document_type: DocumentType,
+    existing: Sequence[ExpenseRecord],
+    recipients: RecipientBook,
+    caption: str,
+    message_number: int | None,
+) -> Match | None:
+    """Reconcile against the unpaid counterparts of the last few messages.
+
+    Both directions, since the order varies: a bill against recent
+    transfer-only rows, a transfer against recent bill-only rows, and a
+    transfer against several recent bills. A match here ignores how far apart
+    the dates are, so it is paired outright only when the link is strong and
+    the dates are not far apart; otherwise it is a question, never a new row.
+    """
+    if message_number is None or document_type not in (
+        DocumentType.TRANSFER_RECEIPT,
+        DocumentType.BILL,
+    ):
+        return None
+    recent = [
+        row for row in existing if is_ours(row.expense_id) and _is_recent(row, message_number)
+    ]
+    waiting = [
+        (row, _reasons_related(row, incoming, caption, recipients))
+        for row in recent
+        if row.amount_k_idr == incoming_k and _lacks_the_other_half(row, document_type)
+    ]
+    related = [(row, reasons) for row, reasons in waiting if reasons]
+    missing = "transfer" if document_type is DocumentType.TRANSFER_RECEIPT else "bill"
+
+    # The document sent just before is the pair. Judged before the weaker
+    # evidence, because adjacency needs none of it: a bill and its reimbursement
+    # usually share no name, category or word, and the date on one of them is
+    # often only the day it was photographed. Two candidates this close are a
+    # real ambiguity and fall through to a question.
+    adjacent = [
+        (row, reasons)
+        for row, reasons in waiting
+        if abs(message_number - _latest_message(row)) <= ADJACENT_MESSAGES
+    ]
+    if len(adjacent) == 1:
+        row, reasons = adjacent[0]
+        how_far = abs(message_number - _latest_message(row))
+        found = (
+            f"{row.expense_id} is for exactly this amount, still has no {missing}, and "
+            f"came {how_far} message(s) before this one"
+        )
+        if _within_window(row.expense_date, incoming_date, SETTLEMENT_REACH):
+            return Match(
+                MatchKind.ENRICH,
+                f"{found}, so they are taken as one expense",
+                expense=row,
+                adjacent=True,
+            )
+        return Match(
+            MatchKind.ASK,
+            f"{found}, but it is dated {_written(row.expense_date)} and this one "
+            f"{_written(incoming_date)}, so whether they are two halves of one expense or "
+            "two expenses needs a person",
+            expense=row,
+            candidates=[row],
+        )
+    if len(adjacent) > 1:
+        return Match(
+            MatchKind.ASK,
+            f"{len(adjacent)} expenses from the last few messages are for exactly this "
+            f"amount and still have no {missing}, so which one this belongs to is not clear",
+            candidates=[row for row, _ in adjacent],
+        )
+
+    if len(related) == 1:
+        row, reasons = related[0]
+        how_far = abs(message_number - _latest_message(row))
+        found = (
+            f"{row.expense_id} is for exactly this amount and still has no {missing}, and "
+            f"came {how_far} message(s) before this one ({', '.join(reasons)})"
+        )
+        strong = "the caption names its payee" in reasons
+        if strong and _within_window(row.expense_date, incoming_date, SETTLEMENT_REACH):
+            return Match(
+                MatchKind.ENRICH,
+                f"{found}, so they are taken as one expense",
+                expense=row,
+            )
+        why = (
+            f"it is dated {_written(row.expense_date)} and this one {_written(incoming_date)}"
+            if not _within_window(row.expense_date, incoming_date, SETTLEMENT_REACH)
+            else "nothing in the caption confirms the link"
+        )
+        return Match(
+            MatchKind.ASK,
+            f"{found}, but {why}, so whether they are two halves of one expense or "
+            "two expenses needs a person",
+            expense=row,
+            candidates=[row],
+        )
+    if len(related) > 1:
+        return Match(
+            MatchKind.ASK,
+            f"{len(related)} of the last few messages' expenses are for exactly this amount "
+            f"and still have no {missing}, so which one this belongs to is not clear",
+            candidates=[row for row, _ in related],
+        )
+
+    if document_type is DocumentType.TRANSFER_RECEIPT:
+        return _match_several_bills(incoming_k, recent, incoming, recipients, existing)
+    return None
+
+
+def _match_several_bills(
+    incoming_k: int,
+    nearby: Sequence[ExpenseRecord],
+    incoming: ExtractedExpense,
+    recipients: RecipientBook,
+    everything: Sequence[ExpenseRecord],
+) -> Match | None:
     """One transfer reimbursing a batch of bills at once.
 
     Five bills photographed separately become five rows, and the transfer that
@@ -234,22 +548,8 @@ def _match_several_bills(incoming_k: int, nearby: Sequence[ExpenseRecord]) -> Ma
     coincidental single amounts, which is why nothing is settled unless exactly
     one combination fits.
     """
-    unpaid = _unpaid(nearby)
-    if len(unpaid) < 2:
-        return None
-
-    fits: list[tuple[ExpenseRecord, ...]] = []
-    for size in range(2, min(MAX_BILLS_PER_TRANSFER, len(unpaid)) + 1):
-        for combination in combinations(unpaid, size):
-            total = sum(c.amount_k_idr for c in combination)
-            if _sums_to(total, incoming_k, size):
-                fits.append(combination)
-        if fits:
-            # Smaller combinations are the likelier reading, so once a size
-            # fits there is no point considering larger ones: adding a bill
-            # worth nothing is not a different answer.
-            break
-
+    unpaid = [bill for bill in _unpaid(nearby) if not _has_exact_transfer(bill, everything)]
+    fits = _combinations_summing_to(incoming_k, unpaid)
     if not fits:
         return None
     if len(fits) > 1:
@@ -264,6 +564,38 @@ def _match_several_bills(incoming_k: int, nearby: Sequence[ExpenseRecord]) -> Ma
         )
 
     chosen = list(fits[0])
+    unlinked = [
+        bill
+        for bill in chosen
+        if not _linked(
+            bill,
+            payee=incoming.recipient,
+            category_2=incoming.category_2,
+            description=incoming.description,
+            recipients=recipients,
+        )
+    ]
+    # A pair whose sum is close is easily a coincidence, so both must be linked.
+    # Three or more landing within the slack is far less likely by chance, and a
+    # bill that was misread or recategorised should not sink a batch of five, so
+    # one link anywhere in it is enough.
+    if len(chosen) <= SMALL_COMBINATION:
+        unlinked_blocks = bool(unlinked)
+    else:
+        unlinked_blocks = len(unlinked) == len(chosen)
+    if unlinked_blocks:
+        # Amounts alone are a coincidence waiting to happen, and settling writes
+        # the transfer's payee onto every bill.
+        return Match(
+            MatchKind.ASK,
+            f"{incoming_k} k IDR is the total of {', '.join(c.expense_id for c in chosen)}, "
+            "but nothing but the amounts links this transfer to "
+            + ", ".join(c.expense_id for c in unlinked)
+            + " (different payee, category and description), so it is not settled "
+            "without a person confirming",
+            candidates=chosen,
+            settles_together=True,
+        )
     return Match(
         MatchKind.SETTLE_MANY,
         f"settles {len(chosen)} unpaid bills totalling {incoming_k} k IDR: "
@@ -272,10 +604,125 @@ def _match_several_bills(incoming_k: int, nearby: Sequence[ExpenseRecord]) -> Ma
     )
 
 
+def _within_batch_window(
+    existing: Sequence[ExpenseRecord], around: date | None
+) -> list[ExpenseRecord]:
+    return [row for row in existing if _within_window(row.expense_date, around, BATCH_WINDOW)]
+
+
+def _combinations_summing_to(
+    target_k: int, unpaid: Sequence[ExpenseRecord]
+) -> list[tuple[ExpenseRecord, ...]]:
+    """The smallest sets of bills that add up to a transfer, however many fit."""
+    fits: list[tuple[ExpenseRecord, ...]] = []
+    for size in range(2, min(MAX_BILLS_PER_TRANSFER, len(unpaid)) + 1):
+        for combination in combinations(unpaid, size):
+            total = sum(c.amount_k_idr for c in combination)
+            if _sums_to(total, target_k, size):
+                fits.append(combination)
+        if fits:
+            # Smaller combinations are the likelier reading, so once a size
+            # fits there is no point considering larger ones: adding a bill
+            # worth nothing is not a different answer.
+            break
+    return fits
+
+
+@dataclass(frozen=True)
+class EarlyTransfer:
+    """A transfer filed on its own, which the bills now on file turn out to pay."""
+
+    transfer: ExpenseRecord
+    bills: list[ExpenseRecord]
+
+
+def find_early_transfer(
+    arrived: Sequence[ExpenseRecord],
+    existing: Sequence[ExpenseRecord],
+    recipients: RecipientBook | None = None,
+) -> EarlyTransfer | None:
+    """The transfer that came first, recognised once its bills have all arrived.
+
+    A transfer sent before its bills has nothing to settle, so it is filed as an
+    expense of its own, and each bill then arrives and matches nothing, because
+    none of them equals the transfer. The books end up holding the whole batch
+    twice. So when bills are filed, a transfer-only row is looked for that they
+    add up to, under the same rules as the other direction: one combination
+    only, and it must include a bill that has just arrived, so that an old
+    coincidence is not disturbed by an unrelated photo.
+
+    Amounts adding up is not enough, because taking a transfer over writes its
+    payee onto every bill and deletes its row. Each bill must also be linked to
+    the transfer (see `_linked`), must have no exact-amount transfer of its own
+    nearby, and where its date was typed by a person the transfer must be dated
+    within a day of it. Failing any of these the transfer is left as it is: a
+    standalone row is a visible gap, a wrong settlement is silent.
+    """
+    recipients = recipients or RecipientBook()
+    new_ids = {row.expense_id for row in arrived}
+    transfers = [
+        row for row in existing if row.has_transfer and not row.has_bill and is_ours(row.expense_id)
+    ]
+    found: list[EarlyTransfer] = []
+    for transfer in sorted(transfers, key=_recency, reverse=True):
+        # Next to it in the chat counts as near, whatever the dates say: a bill
+        # whose date was misread still arrived beside the transfer it belongs to.
+        sent_with = _message_number(transfer.transfer_photo_url)
+        nearby = [
+            bill
+            for bill in existing
+            if (
+                _within_window(bill.expense_date, transfer.expense_date, BATCH_WINDOW)
+                or _is_recent(bill, sent_with)
+            )
+            and not _has_exact_transfer(bill, existing, besides=transfer.expense_id)
+            and _agrees_with_stated_date(bill, transfer)
+        ]
+        fits = [
+            fit
+            for fit in _combinations_summing_to(transfer.amount_k_idr, _unpaid(nearby))
+            if any(row.expense_id in new_ids for row in fit)
+            and all(
+                _linked(
+                    bill,
+                    payee=transfer.vendor,
+                    category_2=transfer.category_2,
+                    description=transfer.description,
+                    recipients=recipients,
+                )
+                for bill in fit
+            )
+        ]
+        found += [EarlyTransfer(transfer, list(fit)) for fit in fits]
+    return found[0] if len(found) == 1 else None
+
+
+def _agrees_with_stated_date(bill: ExpenseRecord, transfer: ExpenseRecord) -> bool:
+    if not is_dated_by_hand(bill.comment):
+        return True
+    return _within_window(bill.expense_date, transfer.expense_date, STATED_DATE_TOLERANCE)
+
+
+def _message_number(url: str | None) -> int:
+    tail = (url or "").rstrip("/").rsplit("/", 1)[-1]
+    return int(tail) if tail.isdigit() else 0
+
+
+def _recency(row: ExpenseRecord) -> tuple[date, int]:
+    """Newest first: the row's date, then the latest message that evidence it.
+
+    Telegram message numbers only grow, so of two rows on one day the one whose
+    photo came later is the more recent.
+    """
+    latest = max(_message_number(row.bill_photo_url), _message_number(row.transfer_photo_url))
+    return (row.expense_date or date.min, latest)
+
+
 def _unpaid(nearby: Sequence[ExpenseRecord]) -> list[ExpenseRecord]:
+    """The unpaid bills, newest first, so the cap drops the oldest."""
     return sorted(
         (c for c in nearby if c.has_bill and not c.has_transfer),
-        key=lambda c: c.expense_date or date.min,
+        key=_recency,
         reverse=True,
     )[:MAX_UNPAID_CONSIDERED]
 

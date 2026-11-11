@@ -132,3 +132,40 @@ def test_unknown_telegram_fields_do_not_break_parsing():
 
     assert update.effective_message is not None
     assert update.effective_message.chat.id == GROUP_CHAT_ID
+
+
+def _document_update(mime: str, name: str) -> dict:
+    payload = make_update(caption="invoice")
+    payload["message"]["document"] = {
+        "file_id": "doc1",
+        "file_unique_id": "uqdoc",
+        "file_name": name,
+        "mime_type": mime,
+    }
+    return payload
+
+
+async def test_a_pdf_sent_as_a_file_is_downloaded_like_a_photo(pipeline, telegram, settings):
+    telegram.photo_bytes = b"%PDF-1.7 invoice"
+    outcome = await handle(pipeline, _document_update("application/pdf", "inv.pdf"))
+
+    assert outcome.action is Action.AWAITING_CLASSIFIER
+    assert telegram.downloaded == ["doc1"]
+    stored = list(Path(settings.photo_dir).iterdir())
+    assert [p.suffix for p in stored] == [".pdf"]
+
+
+async def test_an_unreadable_file_type_is_ignored_and_the_sender_told(pipeline, telegram):
+    outcome = await handle(pipeline, _document_update("application/zip", "x.zip"))
+
+    assert outcome.action is Action.IGNORED
+    assert telegram.downloaded == []
+
+
+def test_the_classifier_sends_pdfs_as_files_and_images_as_images():
+    from hari_lari_expense_tracking.classifier import extension_for, sniff_mime
+
+    assert sniff_mime(b"%PDF-1.4") == "application/pdf"
+    assert sniff_mime(b"\x89PNG\r\n") == "image/png"
+    assert sniff_mime(b"\xff\xd8\xff") == "image/jpeg"
+    assert extension_for(b"%PDF") == ".pdf"

@@ -45,7 +45,24 @@ _GUIDANCE = """\
 - Furniture, Bar/Kitchen Fit Out, Space Fit Out: fitting out the premises.
 - Hindu Offerings: canang, banten and ceremony costs.
 - Utilities & Services: electricity, water, internet, waste collection.
-- Uncategorised: use this when nothing fits. Do not force a bad category.\
+- Installation: paying someone to install or connect something (AC, plumbing, electrics).
+- Waste Disposal: rubble removal, skip hire, "buang puing".
+- Design: architect, interior designer, drawings.
+- Staff Expenses: meals, transport, accommodation or medical costs of staff, not wages.
+- Property Management: upkeep of the premises and grounds once built. Gardening
+  ("taman", "kebun", "tukang kebun"), pool, pest control, repairs, caretaker.
+  Gardening is never a fit out.
+- Security: guards, CCTV monitoring, "satpam", "pecalang".
+- Cash Management: withdrawals, cash top-ups, change, bank fees.
+- Office & Admin: stationery, printing, permits, licences, notary.
+- IT Tools & Services: software, subscriptions, POS, domains, wifi equipment.
+- Transport: delivery, courier, fuel, ride-hailing, "ongkir" when it is the whole bill.
+- Uncategorised: use this when nothing fits. Do not force a bad category.
+
+Construction is the one-off cost of building and fitting out the cafe; Operations is
+what it costs to run it day to day. The same shop can sell either, so choose by what
+the purchase is for. Where the caption says what it was for ("Kitchen ingredients",
+"Gardening", "Kasbon tukang"), follow the caption.\
 """
 
 
@@ -109,8 +126,8 @@ Today is {today.isoformat()}.
 
 Set `kind` to one of:
 
-- "expense": the photo shows a bill, invoice, nota, kwitansi, or a completed bank or
-  e-wallet transfer.
+- "expense": the photo shows a bill, invoice, nota, kwitansi, a marketplace order page, or
+  a completed bank or e-wallet transfer.
 - "not_expense": anything else. A photo of the building site, of food, of people, of a
   product someone is still thinking about buying, a price list, a menu, a screenshot of
   a chat, or a question about a payment made earlier.
@@ -125,6 +142,17 @@ Set `document_type` by asking **who produced the document**, not whether it was 
   is marked as settled, by "Lunas", "BAYAR", "KEMBALI", "DEBIT", a card name or "TERIMA
   KASIH": someone paid at the counter, usually out of their own pocket, and the bank
   transfer paying them back is a separate photo.
+- A marketplace order page is a "bill" too: a screenshot of Shopee, Tokopedia, Lazada,
+  Blibli or a similar app showing a paid order with its items and a "Total Pesanan" (or
+  "Total Pembayaran"). Whatever its fulfilment status, "Sedang Dikemas" (being packed),
+  "Dikirim" (shipped), "Selesai" (completed) alike, the buyer has already paid the
+  marketplace, and the staff member who paid will be reimbursed by a separate bank
+  transfer. Do not call it "none" or "not_expense" because the goods have not arrived.
+  Only an order still marked "Belum Bayar" (unpaid), a cart or a product page is not a
+  bill. Read the amount from "Total Pesanan", the figure actually paid, which already
+  includes discounts, shipping and fees, so it will not equal the sum of the item lines.
+  That is normal and is **not** a reason to set `amount_in_doubt`. Use the seller's
+  shop name as `recipient`.
 - "transfer_receipt": a screenshot of our own banking or e-wallet app showing that money
   left the account, from BCA, BRI, Mandiri, BNI, Permata, GoPay, OVO or DANA. These show
   "Transfer Berhasil", "Transaksi Berhasil" or "Payment Successful" alongside a beneficiary
@@ -154,6 +182,17 @@ final amount payable, labelled something like "Total", "Jumlah", "Total Bayar", 
 Tagihan", "Grand Total" or "Nominal", and not a subtotal, a line item, a balance or an
 account balance after the transfer.
 
+A marketplace order page is the exception to the next rule: each seller's order on it is a
+separate bill that was paid and will be categorised on its own. One screenshot often lists
+several shops, each under its own shop name with its own "Total Pesanan". Put the first
+order in `expense` and every other seller order in `more_expenses`, each with its own
+seller as `recipient`, its own "Total Pesanan" as `amount`, and its own category and
+description. Never add the orders together and never merge two sellers into one. One seller
+with many items is a single order and `more_expenses` stays empty. Include every order you
+can see; if the page is cut off so an order's total is unreadable, choose "inconclusive".
+Use `confidence` and `amount_in_doubt` for the whole screenshot, so lower them if any one
+order is unclear.
+
 If one photo shows **several separate bills**, laid out side by side or overlapping, add
 up their totals and return the sum, and say in `note` how many bills you counted and
 what each came to. If you cannot see every total clearly enough to add them up, choose
@@ -174,7 +213,11 @@ Month names may be Indonesian: Januari, Februari, Maret, April, Mei, Juni, Juli,
 Agustus, September, Oktober, November, Desember. Return `document_date` as YYYY-MM-DD.
 Use the date the document itself carries: the transaction date on a receipt, the issue
 date on a bill. If no date is legible, return null rather than today's date. A date far
-in the future is a misreading.
+in the future is a misreading, and so is one far in the past: a document is sent within
+days of being written, so a date more than about 60 days either side of today (a
+handwritten 2026 read as 2022, say) is almost certainly a misread digit. Look at the
+handwriting again, and if the year or day still does not fit, return null and say in
+`note` what the document seemed to say. The date is then taken from the day it was sent.
 
 A handwritten nota often gives only a month: "Oktober 2026", with no day anywhere on it.
 Return null for those too. Never settle on a day the document does not give, not the
@@ -254,6 +297,22 @@ a builder".
 `confidence` is how sure you are of the verdict, from 0.0 to 1.0. Be honest: a blurred
 total, a cropped document or a figure you had to infer all mean a lower number. `note` is
 one short sentence saying what you saw and what made you decide.
+
+Set `amount_in_doubt` to true whenever the total cannot be taken at face value: handwriting
+written over or beside a printed total, a figure crossed out or amended, line items that do
+not add up to the stated total (but not on a marketplace order, where the total is lower
+or higher than the lines because of discounts and fees), or two different totals on one
+document. A person has to look at that paper, so when `amount_in_doubt` is true keep
+`confidence` at 0.6 or below, however clearly you can read each individual figure, and say
+in `note` which figures disagree. Never settle such a disagreement silently by choosing the
+figure that looks most likely.
+
+A bill and the transfer that reimburses it are usually forwarded one straight after the
+other, so the same expense often shows up as two photos with captions such as "Kitchen
+ingredients" and then "Reim kitchen ingredients" ("reim" is short for reimbursement,
+"bayar" for paid). Describe and categorise each photo by what it shows and says, in the
+same terms you would use for its twin, so that the two read as one expense. Do not try
+to decide whether it matches another photo; that is done elsewhere.
 
 The message may carry a caption written by the sender. Use it as context, but trust the
 document over the caption when they disagree, except for the category, where the sender's

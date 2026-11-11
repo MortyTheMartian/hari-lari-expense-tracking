@@ -112,6 +112,11 @@ IDR_PER_K = 1000
 LOCAL_TZ = timezone(timedelta(hours=8), "WITA")
 
 
+# A date printed on a document further than this from the day the document
+# was sent is a misreading (2022 for 2026), not a receipt that sat unsent.
+DOCUMENT_DATE_REACH = timedelta(days=60)
+
+
 def round_up_to_k_idr(amount_idr: int) -> int:
     """Convert rupiah to the sheet's k IDR unit, always rounding up.
 
@@ -186,6 +191,30 @@ class ExtractedExpense(BaseModel):
         if self.document_date is None:
             return None
         return datetime.strptime(self.document_date, "%Y-%m-%d").date()
+
+    def date_near(self, sent_on: date | None) -> date | None:
+        """The document's date, unless it cannot be the day it was sent about.
+
+        A handwritten 6 November 2026 read as 2022 is a misreading, and filing
+        the bill under the wrong year puts it years from the transfer that
+        paid it. A document sent now was written within `DOCUMENT_DATE_REACH`
+        of now, in either direction; anything else is dropped so that the day
+        it was sent applies. A day typed beside the photo never comes through
+        here, so it still wins.
+        """
+        printed = self.parsed_date
+        if printed is None or sent_on is None:
+            return printed
+        return printed if abs(printed - sent_on) <= DOCUMENT_DATE_REACH else None
+
+    def misread_date_note(self, sent_on: date | None) -> str:
+        """Said on the row when `date_near` threw a date away, else empty."""
+        if self.parsed_date is None or self.date_near(sent_on) is not None:
+            return ""
+        return (
+            f"document date {self.parsed_date.isoformat()} ignored as a misreading "
+            f"(more than {DOCUMENT_DATE_REACH.days} days from the day it was sent)"
+        )
 
     @property
     def amount_idr(self) -> int | None:
@@ -330,6 +359,28 @@ class Classification(BaseModel):
         ),
     )
 
+    more_expenses: list[ExtractedExpense] = Field(
+        default_factory=list,
+        description=(
+            "Only for a marketplace order page (Shopee, Tokopedia, Lazada and similar) that "
+            "holds several seller orders. `expense` is the first order and each further "
+            "seller order goes here, every one with its own seller as recipient, its own "
+            "'Total Pesanan' as amount and its own category. Empty for everything else, "
+            "including a receipt with many items and an order page with one seller."
+        ),
+    )
+
+    amount_in_doubt: bool = Field(
+        default=False,
+        description=(
+            "True when the total on a document cannot be taken at face value: a "
+            "handwritten figure written over or beside a printed total, a figure that was "
+            "crossed out or corrected, line items that do not add up to the stated total, "
+            "or two different totals on the same document. False for a total that is "
+            "plainly legible and consistent."
+        ),
+    )
+
     @field_validator("confidence")
     @classmethod
     def _clamp(cls, value: float) -> float:
@@ -339,4 +390,19 @@ class Classification(BaseModel):
     def _expense_present_when_claimed(self) -> "Classification":
         if self.kind is MessageKind.EXPENSE and self.expense is None:
             raise ValueError("kind is 'expense' but no expense was extracted")
+        if self.more_expenses:
+            # Several orders are several bills. Giving one transfer receipt's
+            # reference to several rows would make each look like a duplicate
+            # of the others, so only a bill may be read this way.
+            if self.expense is None:
+                raise ValueError("more_expenses given without a first expense")
+            if self.document_type is not DocumentType.BILL:
+                raise ValueError("only a bill can list several expenses")
         return self
+
+    @property
+    def expenses(self) -> list[ExtractedExpense]:
+        """Every expense read off the photo: one, or one per seller order."""
+        if self.expense is None:
+            return []
+        return [self.expense, *self.more_expenses]

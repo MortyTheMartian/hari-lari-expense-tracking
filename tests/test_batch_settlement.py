@@ -37,13 +37,13 @@ def bills(*amounts_k: int):
 
 
 def transfer_of(amount_k: int, **overrides):
-    return make_expense(
-        amount=amount_k * 1000.0,
-        recipient="NI WAYAN EXAMPLE",
-        document_date="2026-11-04",
-        transfer_txn_id="TRX-BATCH",
-        **overrides,
-    )
+    fields = {
+        "amount": amount_k * 1000.0,
+        "recipient": "NI WAYAN EXAMPLE",
+        "document_date": "2026-11-04",
+        "transfer_txn_id": "TRX-BATCH",
+    }
+    return make_expense(**(fields | overrides))
 
 
 def match(incoming, existing, recipients):
@@ -184,3 +184,52 @@ def test_a_small_fee_on_the_transfer_does_not_prevent_the_match(recipients):
 
     assert result.kind is MatchKind.SETTLE_MANY
     assert len(result.candidates) == 2
+
+
+# --- a bulk reimbursement is matched with some lenience ------------------ #
+
+SIX_ORDERS_K = (437, 90, 110, 302, 53, 96)  # each rounded up: 1,088 k
+
+
+def test_six_rounded_up_orders_settle_against_the_exact_transfer(recipients):
+    """1,085,075 IDR is 1,086 k, while the six bills round up to 1,088 k."""
+    result = match(transfer_of(1_086), bills(*SIX_ORDERS_K), recipients)
+
+    assert result.kind is MatchKind.SETTLE_MANY
+    assert len(result.candidates) == 6
+
+
+@pytest.mark.parametrize("transfer_k", [1_080, 1_083, 1_091, 1_094])
+def test_a_fee_or_voucher_drift_of_a_few_k_still_settles(recipients, transfer_k):
+    result = match(transfer_of(transfer_k), bills(*SIX_ORDERS_K), recipients)
+
+    assert result.kind is MatchKind.SETTLE_MANY
+
+
+def test_a_transfer_well_away_from_the_total_does_not_settle(recipients):
+    result = match(transfer_of(1_110), bills(*SIX_ORDERS_K), recipients)
+
+    assert result.kind is not MatchKind.SETTLE_MANY
+
+
+def test_bills_dated_days_from_the_transfer_still_settle(recipients):
+    """A marketplace page is dated by its ship-by day or the day it was sent."""
+    existing = [
+        bill.model_copy(update={"expense_date": date(2026, 11, day)})
+        for bill, day in zip(bills(*SIX_ORDERS_K), (3, 3, 4, 6, 9, 11), strict=True)
+    ]
+
+    result = match(transfer_of(1_086, document_date="2026-11-01"), existing, recipients)
+
+    assert result.kind is MatchKind.SETTLE_MANY
+    assert len(result.candidates) == 6
+
+
+def test_bills_a_month_from_the_transfer_do_not_settle(recipients):
+    existing = [
+        bill.model_copy(update={"expense_date": date(2026, 10, 1)}) for bill in bills(*SIX_ORDERS_K)
+    ]
+
+    result = match(transfer_of(1_086, document_date="2026-11-01"), existing, recipients)
+
+    assert result.kind is not MatchKind.SETTLE_MANY

@@ -70,6 +70,7 @@ def make_result(
     cost_tokens: tuple[int, int] = (1700, 450),
     document_type: DocumentType | None = None,
     covers_several: bool = False,
+    amount_in_doubt: bool = False,
 ) -> ClassificationResult:
     if kind is MessageKind.EXPENSE and expense is None:
         expense = make_expense()
@@ -85,6 +86,7 @@ def make_result(
             note=note,
             expense=expense,
             covers_several=covers_several,
+            amount_in_doubt=amount_in_doubt,
         ),
         usage=Usage(
             model="gpt-6-luna",

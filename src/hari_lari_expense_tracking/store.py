@@ -122,6 +122,8 @@ class MessageLog(Protocol):
         self, chat_id: int, question_message_id: int
     ) -> MessageRecord | None: ...
 
+    async def latest_for(self, chat_id: int, message_id: int) -> MessageRecord | None: ...
+
 
 class ExpenseStore(Protocol):
     async def load_expenses(self) -> list[ExpenseRecord]: ...
@@ -129,6 +131,8 @@ class ExpenseStore(Protocol):
     async def append_expense(self, expense: ExpenseRecord) -> None: ...
 
     async def update_expense(self, expense: ExpenseRecord) -> None: ...
+
+    async def delete_expense(self, expense: ExpenseRecord) -> None: ...
 
 
 def is_recent_question(record: MessageRecord, since: datetime) -> bool:
@@ -168,6 +172,17 @@ def question_asked_as(
         ):
             return record
     return None
+
+
+def latest_for(
+    records: Iterable[MessageRecord], chat_id: int, message_id: int
+) -> MessageRecord | None:
+    """The newest word on one message, which says what is currently true of it."""
+    found = None
+    for record in records:
+        if record.chat_id == chat_id and record.message_id == message_id:
+            found = record
+    return found
 
 
 class JsonlMessageLog:
@@ -216,6 +231,9 @@ class JsonlMessageLog:
     ) -> MessageRecord | None:
         return question_asked_as(self._records(), chat_id, question_message_id)
 
+    async def latest_for(self, chat_id: int, message_id: int) -> MessageRecord | None:
+        return latest_for(self._records(), chat_id, message_id)
+
     def _records(self) -> list[MessageRecord]:
         if not self._path.exists():
             return []
@@ -259,4 +277,11 @@ class JsonlExpenseStore:
         replaced = [expense if row.expense_id == expense.expense_id else row for row in rows]
         self._path.write_text(
             "".join(row.model_dump_json() + "\n" for row in replaced), encoding="utf-8"
+        )
+
+    async def delete_expense(self, expense: ExpenseRecord) -> None:
+        rows = await self.load_expenses()
+        kept = [row for row in rows if row.expense_id != expense.expense_id]
+        self._path.write_text(
+            "".join(row.model_dump_json() + "\n" for row in kept), encoding="utf-8"
         )
