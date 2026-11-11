@@ -11,7 +11,8 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from hari_lari_expense_tracking.pipeline import QUESTION_MEMORY, ExpensePipeline
+from hari_lari_expense_tracking.answers import QUESTION_MEMORY
+from hari_lari_expense_tracking.pipeline import ExpensePipeline
 from hari_lari_expense_tracking.schema import Action
 from hari_lari_expense_tracking.store import (
     JsonlExpenseStore,
@@ -119,7 +120,7 @@ async def test_the_photo_being_asked_about_is_not_quoted_back_at_itself(pipeline
 
 def test_the_shortfall_question_asks_for_the_one_number_that_settles_it():
     from hari_lari_expense_tracking.matching import Match, MatchKind
-    from hari_lari_expense_tracking.pipeline import _what_to_reply
+    from hari_lari_expense_tracking.reporting import _what_to_reply
     from hari_lari_expense_tracking.schema import Classification, DocumentType, MessageKind
 
     verdict = Classification(
