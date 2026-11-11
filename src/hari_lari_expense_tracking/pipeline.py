@@ -226,14 +226,6 @@ def _the_bill_among(
     return bills[0] if len(bills) == 1 else None
 
 
-def _which_one(questions: list[MessageRecord]) -> str:
-    """Asked back when an answer could belong to more than one question."""
-    lines = ["I am not sure which of these you mean. Reply to the one you are answering:"]
-    for question in questions[:4]:
-        lines.append(f"  {question.summary[:90]}")
-    return "\n".join(lines)
-
-
 def _message_from(record: MessageRecord) -> Message:
     """The receipt a question was about, rebuilt from the log.
 

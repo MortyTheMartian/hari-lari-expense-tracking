@@ -25,8 +25,6 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
-NO_PHOTO_NOTE = "Text-only message, nothing to read."
-
 # The most a second attempt may be given, so that a photo failing twice still
 # costs well under the one cent an expense is allowed to.
 RETRY_CEILING = 16_000
@@ -222,15 +220,4 @@ def build_classifier(settings: "Settings") -> OpenAIClassifier | None:
         model=settings.openai_model,
         reasoning_effort=settings.openai_reasoning_effort,
         max_output_tokens=settings.openai_max_output_tokens,
-    )
-
-
-def text_only_not_an_expense() -> Classification:
-    """The verdict for a message with no image, used without calling the API."""
-    return Classification(
-        kind=MessageKind.NOT_EXPENSE,
-        document_type=DocumentType.NONE,
-        confidence=1.0,
-        note=NO_PHOTO_NOTE,
-        expense=None,
     )
