@@ -22,7 +22,12 @@ existing row instead of creating a competing one.
    Ordinary chatter costs nothing beyond that reading, and a message *with* a photo is
    never an answer: a photograph is a new document whatever its caption says.
 4. The photo and caption go to the classifier, which answers in a strict JSON schema:
-   is this an expense, is it a bill or a transfer receipt, and what are the fields.
+   is this an expense, is it a bill or a transfer receipt, and what are the fields. When
+   photos filed in the last few messages are still waiting for their other half, they are
+   shown to it too, after the image, so that a bill and its transfer are categorised and
+   described alike. That only makes the two readings agree; the amount, date and
+   transaction id still come from this document alone, and whether the two belong together
+   is decided in the next step.
 5. We look for an existing expense this document belongs to. A transfer receipt matches on
    its transaction id; otherwise documents are matched on amount and date.
 6. We either create a row, enrich a row, or ask a human. Every outcome is written to the
@@ -51,8 +56,9 @@ process, so the service must also be deployed with `--max-instances=1`.
 ## Status
 
 End to end: a photo arrives, is read, is matched against the expenses already on file, and
-becomes a new row, a completed row, or a question. What is left is the tap-button replies
-for answering those questions, and deployment to Cloud Run.
+becomes a new row, a completed row, or a question. Questions are answered by typing in the
+group, and the answer is read by the model; there are no tap buttons. The pieces for Cloud
+Run are in the repo: the `Dockerfile`, the CI workflow and the `set-webhook` command below.
 
 ## Setup
 
