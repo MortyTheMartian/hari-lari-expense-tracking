@@ -233,3 +233,28 @@ def test_bills_a_month_from_the_transfer_do_not_settle(recipients):
     result = match(transfer_of(1_086, document_date="2026-11-01"), existing, recipients)
 
     assert result.kind is not MatchKind.SETTLE_MANY
+
+
+def test_a_subset_on_the_edge_of_the_slack_does_not_beat_the_exact_whole(recipients):
+    """The reimbursement recap of 12 November 2026.
+
+    Four of the six bills came to 532 k, 9 k short of the 541 k transfer, which
+    is exactly the slack a four-bill set is allowed, so the search stopped there
+    and left the 3 k and 6 k bills unpaid. All six add up exactly.
+    """
+    existing = bills(81, 3, 6, 39, 187, 225)
+
+    result = match(transfer_of(541), existing, recipients)
+
+    assert result.kind is MatchKind.SETTLE_MANY
+    assert len(result.candidates) == 6
+
+
+def test_a_larger_set_that_fits_no_better_does_not_replace_a_smaller_one(recipients):
+    """A bill worth nothing must not turn an exact pair into a question."""
+    existing = bills(300, 200, 0)
+
+    result = match(transfer_of(500), existing, recipients)
+
+    assert result.kind is MatchKind.SETTLE_MANY
+    assert len(result.candidates) == 2

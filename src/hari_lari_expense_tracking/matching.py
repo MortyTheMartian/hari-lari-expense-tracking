@@ -750,19 +750,32 @@ def _within_batch_window(
 def _combinations_summing_to(
     target_k: int, unpaid: Sequence[ExpenseRecord]
 ) -> list[tuple[ExpenseRecord, ...]]:
-    """The smallest sets of bills that add up to a transfer, however many fit."""
-    fits: list[tuple[ExpenseRecord, ...]] = []
+    """The sets of bills that add up to a transfer, however many fit.
+
+    Smaller combinations are the likelier reading, so a size that fits is kept
+    over a larger one that fits no better: adding a bill worth nothing is not a
+    different answer. But a larger set that fits *strictly closer* replaces it,
+    because the slack is wide enough for a subset to pass on the edge while the
+    whole batch is exact. Six bills of 81, 3, 6, 39, 187 and 225 k paid by 541 k
+    were settled as four of them, 532 k, a gap of 9 k that the slack allowed,
+    and the other two were left unpaid.
+    """
+    best: list[tuple[ExpenseRecord, ...]] = []
+    best_gap: int | None = None
     for size in range(2, min(MAX_BILLS_PER_TRANSFER, len(unpaid)) + 1):
+        fits: list[tuple[ExpenseRecord, ...]] = []
         for combination in combinations(unpaid, size):
             total = sum(c.amount_k_idr for c in combination)
             if _sums_to(total, target_k, size):
                 fits.append(combination)
-        if fits:
-            # Smaller combinations are the likelier reading, so once a size
-            # fits there is no point considering larger ones: adding a bill
-            # worth nothing is not a different answer.
+        if not fits:
+            continue
+        gap = min(abs(sum(c.amount_k_idr for c in fit) - target_k) for fit in fits)
+        if best_gap is None or gap < best_gap:
+            best, best_gap = fits, gap
+        if best_gap == 0:
             break
-    return fits
+    return best
 
 
 @dataclass(frozen=True)
