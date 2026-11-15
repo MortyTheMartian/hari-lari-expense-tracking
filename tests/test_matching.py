@@ -434,3 +434,34 @@ def test_the_first_expense_of_all_is_new(recipients):
     result = match(make_expense(), DocumentType.TRANSFER_RECEIPT, [], recipients)
 
     assert result.kind is MatchKind.NEW
+
+
+# --- an answer to "which of these?" picks the row it names --------------- #
+
+
+def test_an_answer_naming_one_payee_chooses_that_candidate(recipients):
+    """Two unpaid transfers of 123 k: "matches I Wayan Test" must not file a third row."""
+    from hari_lari_expense_tracking.matching import resolve_by_answer
+
+    test = record(
+        "exp_20261106_c5e63c", amount_k_idr=123, vendor="I WAYAN TEST", transfer_sent=True
+    )
+    laundry = record(
+        "exp_20261103_2b94a8", amount_k_idr=123, vendor="DNID YUDXXXXX", transfer_sent=True
+    )
+    asked = match(
+        make_expense(recipient="UD. CIPTA KARYA", amount=123_000.0),
+        DocumentType.BILL,
+        [test, laundry],
+        recipients,
+    )
+    assert asked.kind is MatchKind.ASK and asked.expense is None
+
+    chosen = resolve_by_answer(
+        asked, "@Someone: 123k matches I Wayan Test transfer", recipients, "UD. CIPTA KARYA"
+    )
+    assert chosen.kind is MatchKind.ENRICH
+    assert chosen.expense is test
+
+    vague = resolve_by_answer(asked, "@Someone: Yes", recipients, "UD. CIPTA KARYA")
+    assert vague is asked

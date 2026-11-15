@@ -627,6 +627,42 @@ def _one_of_the_recent(
     )
 
 
+def resolve_by_answer(
+    match: Match, answer: str, recipients: RecipientBook, incoming_party: str = ""
+) -> Match:
+    """Narrow a question about several rows to the one the answer names.
+
+    A yes to "which of these two?" proposes nothing to merge into, and with no
+    row to merge into the document was filed as a row of its own, which is the
+    double count the question existed to prevent. If the answer names the payee
+    of exactly one candidate ("123k matches I Wayan Test transfer") that is the
+    row. Anything less definite leaves the match as it was.
+    """
+    if (
+        match.kind is not MatchKind.ASK
+        or match.expense is not None
+        or match.settles_together
+        or len(match.candidates) < 2
+    ):
+        return match
+    named = [
+        row
+        for row in match.candidates
+        if any(
+            _caption_names(answer, party, recipients) and not recipients.same(party, incoming_party)
+            for party in row.parties
+        )
+    ]
+    if len(named) != 1:
+        return match
+    return Match(
+        MatchKind.ENRICH,
+        f"the answer names {named[0].expense_id}, which had been one of "
+        f"{len(match.candidates)} candidates",
+        expense=named[0],
+    )
+
+
 def _missing_half(document_type: DocumentType) -> str:
     """What a row is waiting for, given the document that has just arrived."""
     return "transfer" if document_type is DocumentType.TRANSFER_RECEIPT else "bill"

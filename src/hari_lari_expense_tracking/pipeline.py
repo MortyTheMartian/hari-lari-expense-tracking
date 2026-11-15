@@ -24,7 +24,14 @@ from .interpret import (
     Interpretation,
     OpenAIAnswerInterpreter,
 )
-from .matching import Match, MatchKind, find_early_transfer, find_match, recent_neighbours
+from .matching import (
+    Match,
+    MatchKind,
+    find_early_transfer,
+    find_match,
+    recent_neighbours,
+    resolve_by_answer,
+)
 from .orders import Orders
 from .outcome import Classifier, Outcome, evidence_held, message_from, stored_verdict
 from .pricing import Usage
@@ -299,6 +306,8 @@ class ExpensePipeline(Intake, Reporting, Answers, Splitting, Orders):
             return await self._ask_human(
                 message, result, photo_path, match.reason, match=match, message_url=url
             )
+        if confirmed:
+            match = resolve_by_answer(match, comment, self._recipients, incoming.recipient)
 
         if match.kind is MatchKind.SETTLE_MANY or (
             match.kind is MatchKind.ASK and match.settles_together
