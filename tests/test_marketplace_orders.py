@@ -243,3 +243,10 @@ def test_the_prompt_says_a_packed_marketplace_order_is_a_bill():
     text = build_instructions(TODAY)
     assert "Sedang Dikemas" in text and "Total Pesanan" in text
     assert "more_expenses" in text
+
+
+def test_the_prompt_says_a_reimbursement_recap_is_several_bills():
+    text = build_instructions(TODAY)
+    assert "reimbursement recap" in text.lower()
+    assert "each data row is a separate bill" in text
+    assert "total, sum or average bar" in text

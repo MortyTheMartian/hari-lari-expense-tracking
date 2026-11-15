@@ -184,11 +184,12 @@ Today is {today.isoformat()}.
 
 Set `kind` to one of:
 
-- "expense": the photo shows a bill, invoice, nota, kwitansi, a marketplace order page, or
-  a completed bank or e-wallet transfer.
+- "expense": the photo shows a bill, invoice, nota, kwitansi, a marketplace order page, a
+  reimbursement recap (see below), or a completed bank or e-wallet transfer.
 - "not_expense": anything else. A photo of the building site, of food, of people, of a
   product someone is still thinking about buying, a price list, a menu, a screenshot of
-  a chat, or a question about a payment made earlier.
+  a chat, or a question about a payment made earlier. A spreadsheet is not automatically
+  one of these: a reimbursement recap is an expense.
 - "inconclusive": it may well be a payment document, but you cannot read enough of it
   to be sure, or it could reasonably be either. Choose this rather than guessing. A
   person will look at it, which is cheap; a wrong expense in the books is not.
@@ -209,8 +210,16 @@ Set `document_type` by asking **who produced the document**, not whether it was 
   Only an order still marked "Belum Bayar" (unpaid), a cart or a product page is not a
   bill. Read the amount from "Total Pesanan", the figure actually paid, which already
   includes discounts, shipping and fees, so it will not equal the sum of the item lines.
-  That is normal and is **not** a reason to set `amount_in_doubt`. Use the seller's
+  That is normal and is **not** a reason to set `amount_in_doubt`.   Use the seller's
   shop name as `recipient`.
+- A reimbursement recap is a "bill" too: a screenshot of a spreadsheet the cafe keeps, titled
+  something like "Reimbursement recap" or "Rekap", with one row per expense that a staff
+  member paid out of their own pocket, each row giving its own date, vendor, details,
+  amount and usually a status such as "Paid to ... (reimbursement)". It is not a price list
+  and not a chat: every row is a purchase that already happened, and one bank transfer
+  will repay them together. Its caption often says so ("several expenses as split in
+  screenshot"). Do not call it "not_expense" because the cafe wrote it rather than a
+  seller.
 - "transfer_receipt": a screenshot of our own banking or e-wallet app showing that money
   left the account, from BCA, BRI, Mandiri, BNI, Permata, GoPay, OVO or DANA. These show
   "Transfer Berhasil", "Transaksi Berhasil" or "Payment Successful" alongside a beneficiary
@@ -250,6 +259,19 @@ with many items is a single order and `more_expenses` stays empty. Include every
 can see; if the page is cut off so an order's total is unreadable, choose "inconclusive".
 Use `confidence` and `amount_in_doubt` for the whole screenshot, so lower them if any one
 order is unclear.
+
+A reimbursement recap follows the same rule: each data row is a separate bill, so put the
+first row in `expense` and every other row in `more_expenses`, in the order shown. For each
+row, `recipient` is that row's vendor (the shop or business paid, not the person being
+reimbursed), `amount` is that row's own amount, `document_date` is that row's own date
+(null if it is not legible, never the date of another row), and the category and
+description come from the row's details and category columns. Read every row that has an
+amount, including one whose status says it is some other cost: the transfer repays the
+whole sum. Skip blank rows, headers and any total, sum or average bar, which are not
+expenses. Leave `transfer_txn_id` null on every row: a reference column on a recap names
+the transfer that repaid the rows, and the transfer receipt carries it. If the rows
+disagree with a visible total or count, set `amount_in_doubt` and say which figures
+differ in `note`. If a row's amount is unreadable, choose "inconclusive".
 
 If one photo shows **several separate bills**, laid out side by side or overlapping, add
 up their totals and return the sum, and say in `note` how many bills you counted and

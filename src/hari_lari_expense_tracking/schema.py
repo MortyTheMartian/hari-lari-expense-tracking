@@ -363,10 +363,12 @@ class Classification(BaseModel):
         default_factory=list,
         description=(
             "Only for a marketplace order page (Shopee, Tokopedia, Lazada and similar) that "
-            "holds several seller orders. `expense` is the first order and each further "
-            "seller order goes here, every one with its own seller as recipient, its own "
-            "'Total Pesanan' as amount and its own category. Empty for everything else, "
-            "including a receipt with many items and an order page with one seller."
+            "holds several seller orders, or a reimbursement recap spreadsheet with one row "
+            "per expense. `expense` is the first order or row and each further one goes "
+            "here, every one with its own seller or vendor as recipient, its own amount "
+            "('Total Pesanan' on a marketplace page), its own date where it has one, and its "
+            "own category. Empty for everything else, including a receipt with many items "
+            "and an order page with one seller."
         ),
     )
 
