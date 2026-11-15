@@ -34,8 +34,10 @@ def test_it_refuses_to_start_without_a_reachable_sheet(settings):
             pass
 
 
-def test_healthz_answers_for_cloud_run(client):
-    response = client.get("/healthz")
+@pytest.mark.parametrize("path", ["/health", "/healthz"])
+def test_health_answers_for_cloud_run(client, path):
+    """/health is the one Cloud Run can reach; its front end intercepts /healthz."""
+    response = client.get(path)
 
     assert response.status_code == 200
     assert response.json() == {"status": "ok"}

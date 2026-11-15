@@ -57,6 +57,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         lifespan=lifespan,
     )
 
+    # Cloud Run's front end swallows /healthz on *.run.app with its own 404, so
+    # the request never reaches the container. /health is the path to probe when
+    # deployed; /healthz stays for local use and for other hosts.
+    @app.get("/health")
     @app.get("/healthz")
     async def healthz() -> dict[str, str]:
         return {"status": "ok"}
