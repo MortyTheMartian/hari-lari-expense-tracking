@@ -258,3 +258,13 @@ def test_a_larger_set_that_fits_no_better_does_not_replace_a_smaller_one(recipie
 
     assert result.kind is MatchKind.SETTLE_MANY
     assert len(result.candidates) == 2
+
+
+def test_a_batch_of_ten_bills_settles(recipients):
+    """The cap is ten, and the search must still finish and find the one set."""
+    existing = bills(81, 3, 6, 39, 187, 225, 54, 112, 18, 275)  # 1,000 k
+
+    result = match(transfer_of(1_000), existing, recipients)
+
+    assert result.kind is MatchKind.SETTLE_MANY
+    assert len(result.candidates) == 10

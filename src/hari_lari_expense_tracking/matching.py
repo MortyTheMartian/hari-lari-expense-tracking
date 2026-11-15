@@ -72,7 +72,7 @@ _TXN_NOISE = re.compile(r"[^A-Za-z0-9]+")
 # only up to this size, and only this many unpaid bills are considered, because
 # the number of subsets grows fast and a coincidental sum becomes likelier the
 # more of them there are to choose from.
-MAX_BILLS_PER_TRANSFER = 6
+MAX_BILLS_PER_TRANSFER = 10
 
 # Extra leniency for a bulk reimbursement, in thousandths of the transfer. 0.4%
 # is about 4 k on a transfer of a million: enough for a fee or voucher drift,
