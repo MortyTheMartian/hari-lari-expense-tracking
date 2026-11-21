@@ -16,7 +16,10 @@ How a case is made:
   again. Those are the log records that cost tokens, in order.
 - The log does not keep what the interpreter made of a typed answer, only what
   it cost, so those are written out below in `UNDERSTOOD`, each read by hand
-  from the sentence and from what the bot did next.
+  from the sentence and from what the bot did next, and recorded as the Brief
+  the understander would give. Captions get no Brief: the photo is read
+  regardless, and `expense-bot replay --live-briefs` is how the real readings
+  of the words are tried against these cases.
 - The expected rows are the rows in the staging sheet that point at one of the
   case's messages. The backfill was reviewed (t17) and frozen (t18) before
   promotion, so those rows are the accepted answer.
@@ -97,6 +100,39 @@ ARTIFACTS = re.compile(r"could not re-read")
 def table(rows: list[list[str]]) -> list[dict[str, str]]:
     header, *body = rows
     return [dict(zip(header, row, strict=False)) for row in body]
+
+
+def answer_item(amount: int | None, what: str | None = None) -> dict:
+    return {
+        "amount_idr": amount,
+        "the_rest": amount is None,
+        "count": 1,
+        "vendor_hint": None,
+        "category_hint": what,
+        "role": "unknown" if what is None else "bill",
+    }
+
+
+def answer_brief(
+    intent: str,
+    about: int | None,
+    items: list[dict],
+    confidence: float,
+    note: str,
+    relation: str = "unstated",
+) -> dict:
+    return {
+        "speech_act": "answer",
+        "refers_to": {"message_id": about, "expense_id": None, "description": None},
+        "declared_count": None,
+        "items": items,
+        "stated_date": None,
+        "relation": relation,
+        "directives": [],
+        "intent": intent,
+        "confidence": confidence,
+        "note": note,
+    }
 
 
 def load(path: Path) -> list[dict[str, str]]:
@@ -212,26 +248,28 @@ class Conversation:
             about = self.answered(mid)
             if about is not None and about in self.records:
                 entry["reply_to_question_about"] = about
-            understanding = self.understanding(mid, about)
-            if understanding is not None:
-                entry["understanding"] = understanding
+            brief = self.brief(mid, about)
+            if brief is not None:
+                entry["brief"] = brief
         return entry
 
-    def understanding(self, mid: int, about: int | None) -> dict | None:
+    def brief(self, mid: int, about: int | None) -> dict | None:
+        """The Brief the model would have given, built from what the interpreter gave."""
         records = self.records[mid]
         if not any(tokens(record) > 0 for record in records):
             return None
         if mid in UNDERSTOOD:
             intent, amount, parts = UNDERSTOOD[mid]
-            return {
-                "is_an_answer": True,
-                "answers_message_id": about,
-                "intent": intent,
-                "amount_idr": amount,
-                "parts": parts or [],
-                "confidence": 0.95,
-                "note": "",
-            }
+            items = [answer_item(amount)] if amount is not None else []
+            items += [answer_item(part["amount_idr"], part["what"]) for part in parts or []]
+            return answer_brief(
+                intent,
+                about,
+                items,
+                0.95,
+                "",
+                relation="its_own" if intent == "its_own_expense" else "unstated",
+            )
         # Read, and not usable: the bot said what was missing and nothing changed.
         note = next(
             (
@@ -241,15 +279,7 @@ class Conversation:
             ),
             "",
         )
-        return {
-            "is_an_answer": True,
-            "answers_message_id": None,
-            "intent": "unclear",
-            "amount_idr": None,
-            "parts": [],
-            "confidence": 0.3,
-            "note": note,
-        }
+        return answer_brief("unclear", None, [], 0.3, note)
 
     def questions(self, mids: set[int]) -> int:
         return len(

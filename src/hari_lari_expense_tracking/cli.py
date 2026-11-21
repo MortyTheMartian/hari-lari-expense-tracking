@@ -17,7 +17,6 @@ from pathlib import Path
 from .audit import audit, summarise
 from .classifier import build_classifier
 from .config import Settings, get_settings
-from .interpret import build_interpreter
 from .pipeline import ExpensePipeline
 from .pricing import MODEL_RATES
 from .review import clean_spreadsheet
@@ -30,6 +29,7 @@ from .sheets import (
     service_account_email,
 )
 from .telegram import Message, TelegramClient, Update, supports_permalinks
+from .understand import build_understander
 
 
 def _configure_logging(verbose: bool) -> None:
@@ -87,7 +87,7 @@ async def _poll(settings: Settings, local: bool) -> int:
             settings,
             classifier=build_classifier(settings),
             expenses=expenses,
-            interpreter=build_interpreter(settings),
+            understander=build_understander(settings),
         )
         watching = settings.telegram_group_chat_id or "every chat (no group id set yet)"
         kept = f"go to {settings.photo_dir}/" if settings.keep_photos else "are not kept on disk"
@@ -385,7 +385,9 @@ async def _audit(settings: Settings, local: bool) -> int:
     return 0
 
 
-async def _replay(targets: list[str], live: bool, quiet: bool, corpus: str) -> int:
+async def _replay(
+    targets: list[str], live: bool, quiet: bool, corpus: str, live_briefs: bool = False
+) -> int:
     """Play recorded conversations through the pipeline offline and check them.
 
     Nothing is written and nothing is sent: the books and the log are in
@@ -403,7 +405,7 @@ async def _replay(targets: list[str], live: bool, quiet: bool, corpus: str) -> i
         print(f"No cases in {corpus}/. See the top of replay.py for the file format.")
         return 1
 
-    live_settings = get_settings() if live else None
+    live_settings = get_settings() if live or live_briefs else None
     tally: dict[str, int] = {}
     cost = 0.0
     for path in paths:
@@ -413,7 +415,9 @@ async def _replay(targets: list[str], live: bool, quiet: bool, corpus: str) -> i
             print(f"{path}: cannot read the case: {error}")
             tally["FAIL"] = tally.get("FAIL", 0) + 1
             continue
-        result = await replay.run_case(case, live_settings=live_settings)
+        result = await replay.run_case(
+            case, live_settings=live_settings, live_briefs=live_briefs and not live
+        )
         problems = replay.check(result)
         status = replay.verdict(case, problems)
         tally[status] = tally.get(status, 0) + 1
@@ -423,7 +427,7 @@ async def _replay(targets: list[str], live: bool, quiet: bool, corpus: str) -> i
         print(f"=> {status}{note}\n")
 
     print(", ".join(f"{count} {name}" for name, count in sorted(tally.items())))
-    if live:
+    if live or live_briefs:
         print(f"model cost ${cost:.5f}")
     if tally.get("XPASS"):
         print("XPASS: a case announced as failing now passes; remove its known_failing.")
@@ -578,6 +582,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="have the real model read the real photos (costs money), not the recorded readings",
     )
+    replay_cases.add_argument(
+        "--live-briefs",
+        action="store_true",
+        help="have the real model read the captions and answers; photos keep their readings",
+    )
     replay_cases.add_argument("--quiet", "-q", action="store_true", help="results only")
     replay_cases.add_argument(
         "--corpus", default="corpus", help="where bare case names are looked up"
@@ -595,7 +604,9 @@ def main(argv: list[str] | None = None) -> int:
             # a case that fails on purpose would otherwise bury it in tracebacks.
             logging.disable(logging.CRITICAL)
         try:
-            return asyncio.run(_replay(args.cases, args.live, args.quiet, args.corpus))
+            return asyncio.run(
+                _replay(args.cases, args.live, args.quiet, args.corpus, args.live_briefs)
+            )
         except KeyboardInterrupt:
             print("\nStopped.")
             return 0

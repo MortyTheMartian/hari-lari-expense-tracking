@@ -15,7 +15,7 @@ import json
 import pytest
 
 from hari_lari_expense_tracking import matching
-from hari_lari_expense_tracking.interpret import Intent, Understanding
+from hari_lari_expense_tracking.brief import Intent
 from hari_lari_expense_tracking.pipeline import ExpensePipeline
 from hari_lari_expense_tracking.schema import (
     DATE_GIVEN_BY_HAND,
@@ -31,14 +31,15 @@ from .conftest import (
     GROUP_CHAT_ID,
     OWNER_CHAT_ID,
     FakeClassifier,
-    FakeInterpreter,
+    FakeUnderstander,
     days_ago,
+    make_brief,
     make_expense,
     make_result,
 )
 
 
-def build(telegram, settings, stores, classifier, interpreter=None) -> ExpensePipeline:
+def build(telegram, settings, stores, classifier, understander=None) -> ExpensePipeline:
     messages, expenses = stores
     return ExpensePipeline(
         telegram=telegram,
@@ -46,7 +47,7 @@ def build(telegram, settings, stores, classifier, interpreter=None) -> ExpensePi
         settings=settings,
         classifier=classifier,
         expenses=expenses,
-        interpreter=interpreter if interpreter is not None else FakeInterpreter(),
+        understander=understander if understander is not None else FakeUnderstander(),
     )
 
 
@@ -334,13 +335,13 @@ def _no_adjacency(monkeypatch):
     monkeypatch.setattr(matching, "ADJACENT_MESSAGES", -1)
 
 
-async def asked_whether_two_are_one(telegram, settings, stores, interpreter=None):
+async def asked_whether_two_are_one(telegram, settings, stores, understander=None):
     """A till receipt and the transfer paying it back, a week apart.
 
     The amounts agree to the rupiah, so the bot asks instead of guessing. This
     is the real 533,775 pair that was filed as two rows for the same money.
     """
-    pipeline = build(telegram, settings, stores, FakeClassifier(make_result()), interpreter)
+    pipeline = build(telegram, settings, stores, FakeClassifier(make_result()), understander)
     pipeline._classify = FakeClassifier(
         make_result(
             document_type=DocumentType.BILL,
@@ -424,24 +425,14 @@ async def test_a_reply_to_a_superseded_question_still_finds_its_receipt(telegram
     one question waiting it would land anyway; with two, the one thing that
     says where it belongs is the id of the bubble it replied to.
     """
-    corrects = Understanding(
-        is_an_answer=True,
-        answers_message_id=2,
+    corrects = make_brief(
         intent=Intent.CORRECTS_THE_READING,
-        amount_idr=None,
-        confidence=0.9,
+        about=2,
         note="A correction to what the photo says.",
     )
-    gives_up = Understanding(
-        is_an_answer=True,
-        answers_message_id=None,
-        intent=Intent.UNCLEAR,
-        amount_idr=None,
-        confidence=0.2,
-        note="",
-    )
+    gives_up = make_brief(intent=Intent.UNCLEAR, confidence=0.2)
     pipeline = await asked_whether_two_are_one(
-        telegram, settings, stores, FakeInterpreter(readings=[corrects, gives_up])
+        telegram, settings, stores, FakeUnderstander(readings=[corrects, gives_up])
     )
     first_bubble = telegram.last_question_id
 
@@ -553,16 +544,7 @@ async def test_an_answer_with_nothing_waiting_is_told_so_rather_than_dropped(
         settings,
         stores,
         FakeClassifier(make_result()),
-        FakeInterpreter(
-            Understanding(
-                is_an_answer=True,
-                answers_message_id=None,
-                intent=Intent.UNCLEAR,
-                amount_idr=None,
-                confidence=0.3,
-                note="",
-            )
-        ),
+        FakeUnderstander(make_brief(intent=Intent.UNCLEAR, confidence=0.3)),
     )
 
     outcome = await send(
@@ -623,15 +605,8 @@ async def test_an_answer_typed_plainly_in_the_group_still_lands(telegram, settin
         telegram,
         settings,
         stores,
-        FakeInterpreter(
-            Understanding(
-                is_an_answer=True,
-                answers_message_id=2,
-                intent=Intent.AGREES,
-                amount_idr=None,
-                confidence=0.9,
-                note="They are two halves of one expense.",
-            )
+        FakeUnderstander(
+            make_brief(intent=Intent.AGREES, about=2, note="They are two halves of one expense.")
         ),
     )
 

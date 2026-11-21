@@ -4,6 +4,7 @@ import logging
 
 from . import trace
 from .answers import answer_notice
+from .brief import Part
 from .classifier import ClassificationResult
 from .expenses import (
     Share,
@@ -34,7 +35,7 @@ class Splitting:
     """One payment, several expenses."""
 
     async def _split(
-        self, message: Message, asked: MessageRecord, verdict: Classification
+        self, message: Message, asked: MessageRecord, verdict: Classification, parts: list[Part]
     ) -> Outcome:
         """Divide one payment into the expenses it actually covered.
 
@@ -49,7 +50,6 @@ class Splitting:
         expense = verdict.expense
         assert expense is not None
         total = expense.amount_idr
-        parts = self._last_interpretation.understanding.parts if self._last_interpretation else []
         shares, complaint = divide(total, parts) if total is not None else ([], "")
         trace.note(
             "split",

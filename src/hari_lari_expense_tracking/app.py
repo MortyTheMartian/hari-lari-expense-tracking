@@ -11,10 +11,10 @@ from fastapi import FastAPI, Header, Request, Response
 
 from .classifier import build_classifier
 from .config import Settings, get_settings
-from .interpret import build_interpreter
 from .pipeline import ExpensePipeline
 from .sheets import build_stores
 from .telegram import TelegramClient, Update
+from .understand import build_understander
 
 log = logging.getLogger(__name__)
 
@@ -88,7 +88,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             settings=resolved,
             classifier=build_classifier(resolved),
             expenses=expenses,
-            interpreter=build_interpreter(resolved),
+            understander=build_understander(resolved),
         )
         try:
             yield

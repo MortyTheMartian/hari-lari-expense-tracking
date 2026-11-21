@@ -12,9 +12,10 @@ many small decisions deep in matching and answering can note themselves with a
 single call and no new parameter. Outside a trace, `note` does nothing, which
 keeps the functions that use it callable from tests and tools on their own.
 
-`brief`, `reconcile` and `plan` are reserved for the stages that will produce
-them. They are written as null until then, so the shape of a trace never
-changes under whoever is reading old rows.
+`brief` holds what the sender claimed (see `brief.py`), or null for a message
+with no words. `reconcile` and `plan` are reserved for the stages that will
+produce them. They are written as null until then, so the shape of a trace
+never changes under whoever is reading old rows.
 """
 
 import json
@@ -127,3 +128,10 @@ def route(name: str) -> None:
     trace = _current.get()
     if trace is not None:
         trace.route = name
+
+
+def brief(reading: dict[str, Any]) -> None:
+    """What the sender claimed, as the understander read it."""
+    trace = _current.get()
+    if trace is not None:
+        trace.brief = _tidy(reading)

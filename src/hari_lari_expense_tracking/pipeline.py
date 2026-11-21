@@ -12,6 +12,7 @@ from datetime import date
 
 from . import trace
 from .answers import Answers
+from .brief import SpeechAct
 from .classifier import ClassificationResult
 from .config import Settings
 from .documents import Documents
@@ -22,11 +23,8 @@ from .expenses import (
     settle_with_early_transfer,
     settle_with_transfer,
 )
-from .intake import Intake
-from .interpret import (
-    Interpretation,
-    OpenAIAnswerInterpreter,
-)
+from .intake import EXPENSE_COMMAND, Intake
+from .listening import Heard, Listening
 from .matching import (
     Match,
     MatchKind,
@@ -52,11 +50,12 @@ from .sheets import telegram_message_url
 from .splitting import Splitting
 from .store import ExpenseStore, MessageLog
 from .telegram import Message, TelegramClient, Update
+from .understand import Understander
 
 log = logging.getLogger(__name__)
 
 
-class ExpensePipeline(Intake, Reporting, Answers, Splitting, Documents):
+class ExpensePipeline(Intake, Listening, Reporting, Answers, Splitting, Documents):
     """One message at a time, from the webhook to a row, a question or nothing."""
 
     def __init__(
@@ -67,7 +66,7 @@ class ExpensePipeline(Intake, Reporting, Answers, Splitting, Documents):
         classifier: Classifier | None = None,
         expenses: ExpenseStore | None = None,
         recipients: RecipientBook | None = None,
-        interpreter: "OpenAIAnswerInterpreter | None" = None,
+        understander: Understander | None = None,
     ) -> None:
         self._telegram = telegram
         self._log = message_log
@@ -75,8 +74,7 @@ class ExpensePipeline(Intake, Reporting, Answers, Splitting, Documents):
         self._classify = classifier
         self._expenses = expenses
         self._recipients = recipients or RecipientBook.from_csv(settings.recipient_aliases_file)
-        self._interpret = interpreter
-        self._last_interpretation: Interpretation | None = None
+        self._understander = understander
         self._one_at_a_time = asyncio.Lock()
 
     async def handle(self, update: Update) -> Outcome:
@@ -127,18 +125,19 @@ class ExpensePipeline(Intake, Reporting, Answers, Splitting, Documents):
                 Action.DUPLICATE_MESSAGE, f"message {message.message_id} already handled"
             )
 
-        # An answer carries no photo and would otherwise be dropped as
-        # chatter, so it is read before the photo test. A message that does
-        # carry a photo is never an answer, whatever its caption says: a
-        # photograph is a new document and has to be read as one. Letting the
-        # caption decide cost the gardening invoice, which arrived captioned
-        # "Gardening" while a question was open, was taken for an answer to
-        # it, and was never downloaded or filed.
+        # Every message with words is read once, caption or typed, and where it
+        # goes is decided by what it says rather than by what is attached.
+        heard = await self._hear(message)
+
+        # A message that carries a photo is never only an answer, whatever its
+        # caption says: a photograph is a new document and has to be read as
+        # one. Letting the caption decide cost the gardening invoice, which
+        # arrived captioned "Gardening" while a question was open, was taken
+        # for an answer to it, and was never downloaded or filed.
         if message.largest_photo is None:
-            answered = await self._act_on_answer(message)
-            if answered is not None:
-                trace.route("answer")
-                return answered
+            routed = await self._route_text(message, heard)
+            if routed is not None:
+                return routed
 
         if message.largest_photo is None and message.document is not None:
             trace.route("document")
@@ -152,13 +151,16 @@ class ExpensePipeline(Intake, Reporting, Answers, Splitting, Documents):
                 message, Action.IGNORED, f"unsupported file type: {message.document.mime_type}"
             )
 
+        reading_cost = heard.reading.charged if heard is not None else None
         if not self._is_candidate(message):
             trace.route("text")
             nudged = await self._loose_follow_up(message)
             if nudged is not None:
                 trace.note("loose_follow_up", "told to reply to the receipt")
                 return nudged
-            return await self._remember(message, Action.IGNORED, "no photo and no /expense command")
+            return await self._remember(
+                message, Action.IGNORED, "no photo and no /expense command", usage=reading_cost
+            )
 
         trace.route("photo" if message.largest_photo is not None else "command")
 
@@ -171,6 +173,7 @@ class ExpensePipeline(Intake, Reporting, Answers, Splitting, Documents):
                 Action.AWAITING_CLASSIFIER,
                 "photo received, classifier not wired up yet",
                 photo_path=photo_path,
+                usage=reading_cost,
             )
 
         # What was filed just before, so that a photo and its twin are read
@@ -184,7 +187,80 @@ class ExpensePipeline(Intake, Reporting, Answers, Splitting, Documents):
             result = await self._classify(image, message.body, neighbours)
         else:
             result = await self._classify(image, message.body)
-        return await self._act_on(message, result, photo_path)
+        # Reading the caption is part of what this photo cost.
+        result = ClassificationResult(result.classification, result.usage.plus(reading_cost))
+        outcome = await self._act_on(message, result, photo_path)
+        if heard is not None and outcome.action in (
+            Action.CREATED_EXPENSE,
+            Action.ENRICHED_EXPENSE,
+            Action.SETTLED_MANY,
+        ):
+            await self._settle_what_the_caption_names(message, heard)
+        return outcome
+
+    async def _route_text(self, message: Message, heard: Heard | None) -> Outcome | None:
+        """Typed text, sent where its Brief says. None leaves it to the text route.
+
+        Chatter the model is sure of is let go here. An answer, a correction or
+        an instruction goes to the answers, and so does anything typed as a
+        reply to a question or to a receipt the bot asked about, because a
+        reply gesture is the strongest sign the bot is being spoken to: if the
+        words cannot be used the person is asked again. A command is a
+        document to read, never an answer.
+        """
+        if heard is None or message.body.lower().startswith(EXPENSE_COMMAND):
+            return None
+        brief = heard.brief
+        if brief.speech_act is SpeechAct.CHATTER and brief.is_sure:
+            trace.route("chatter")
+            return await self._remember(
+                message, Action.IGNORED, f"chatter: {brief.note}", usage=heard.reading.charged
+            )
+        if brief.is_an_answer or heard.hinted is not None or heard.asked_as is not None:
+            answered = await self._act_on_answer(message, heard)
+            if answered is not None:
+                trace.route("answer")
+                return answered
+        return None
+
+    async def _settle_what_the_caption_names(self, message: Message, heard: Heard) -> None:
+        """A caption naming a receipt still being asked about: see if this photo settles it.
+
+        "Bill for the previous transfer" sent while that transfer waits on its
+        missing bill fills the question with this document. The receipt is
+        replayed from its stored reading, so it may settle, merge or turn out
+        to be this same document again, but it is never asked about and never
+        filed as new: nobody has answered it. A figure in the caption belongs
+        to this photo and is never applied to the other receipt.
+        """
+        named = heard.brief.refers_to.message_id
+        if named is None or named == message.message_id:
+            return
+        question = next((q for q in await self._open_questions() if q.message_id == named), None)
+        trace.note(
+            "caption_names", "a waiting receipt" if question else "nothing waiting", receipt=named
+        )
+        if question is None:
+            return
+        verdict = stored_verdict(question)
+        if verdict is None or verdict.expense is None:
+            return
+        replayed = await self._file_expense(
+            message_from(question),
+            ClassificationResult(verdict, Usage(self._model_name(), 0, 0, 0, 0)),
+            question.photo_path,
+            may_ask=False,
+        )
+        trace.note("replay", replayed.action.value, receipt=named)
+        if replayed.action in (
+            Action.SETTLED_MANY,
+            Action.ENRICHED_EXPENSE,
+            Action.DUPLICATE_EXPENSE,
+        ):
+            await self._say_in_group(
+                message,
+                f"That also closed the question about message {named}: {replayed.detail}",
+            )
 
     async def _act_on(
         self,

@@ -47,10 +47,21 @@ async def test_a_low_confidence_photo_records_the_gate_that_stopped_it(settings,
     gate = next(s for s in row["trace"]["steps"] if s["step"] == "gate:confidence")
     assert gate["detail"] == {"confidence": 0.55, "threshold": 0.75}
     assert row["trace"]["outcome"]["action"] == "asked human"
+    # The caption is read even with no model to read it, and says so.
+    assert row["trace"]["brief"]["read_by"] == "fallback"
+    assert row["trace"]["brief"]["speech_act"] == "new_documents"
     # Reserved for the stages that will fill them, so the shape is stable.
-    assert row["trace"]["brief"] is None
     assert row["trace"]["reconcile"] is None
     assert row["trace"]["plan"] is None
+
+
+async def test_a_photo_without_a_caption_has_no_brief(settings, telegram):
+    pipeline = build(telegram, settings, FakeClassifier(make_result()))
+
+    await handle(pipeline, with_photo=True, message_id=13)
+
+    (row,) = rows(settings)
+    assert row["trace"]["brief"] is None
 
 
 async def test_a_filed_expense_records_the_match_and_the_row(settings, telegram):
@@ -66,14 +77,16 @@ async def test_a_filed_expense_records_the_match_and_the_row(settings, telegram)
     assert recorded["file"] == "new row"
 
 
-async def test_chatter_is_traced_as_text_and_the_bot_line_carries_no_trace(settings, telegram):
+async def test_plain_chatter_is_traced_as_chatter_and_costs_nothing(settings, telegram):
     pipeline = build(telegram, settings, FakeClassifier())
 
     await handle(pipeline, text="lunch anyone?", message_id=11)
 
     (row,) = rows(settings)
     assert row["action"] == "ignored"
-    assert row["trace"]["route"] == "text"
+    assert row["trace"]["route"] == "chatter"
+    assert row["trace"]["brief"]["read_by"] == "prefilter"
+    assert row["cost_usd"] == 0
 
 
 async def test_a_bot_said_line_has_no_trace(settings, telegram):

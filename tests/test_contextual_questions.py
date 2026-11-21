@@ -120,7 +120,7 @@ async def test_the_photo_being_asked_about_is_not_quoted_back_at_itself(pipeline
 
 def test_the_shortfall_question_asks_for_the_one_number_that_settles_it():
     from hari_lari_expense_tracking.matching import Match, MatchKind
-    from hari_lari_expense_tracking.reporting import _what_to_reply
+    from hari_lari_expense_tracking.reporting import what_to_reply
     from hari_lari_expense_tracking.schema import Classification, DocumentType, MessageKind
 
     verdict = Classification(
@@ -132,7 +132,7 @@ def test_the_shortfall_question_asks_for_the_one_number_that_settles_it():
     )
     shortfall = Match(MatchKind.ASK, "258 k unaccounted for", missing_k=258)
 
-    reply = _what_to_reply(verdict, shortfall)
+    reply = what_to_reply(verdict, shortfall)
 
     assert "total of the missing bill" in reply
     assert "258 k" in reply, "the figure is the hint that makes it answerable"

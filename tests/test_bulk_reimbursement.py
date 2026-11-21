@@ -9,8 +9,8 @@ amounts was refused as a split that did not add up to the receipt.
 
 import pytest
 
+from hari_lari_expense_tracking.brief import Part
 from hari_lari_expense_tracking.expenses import Share, divide
-from hari_lari_expense_tracking.interpret import Part
 from hari_lari_expense_tracking.schema import Action, DocumentType
 
 from .conftest import GROUP_CHAT_ID, FakeClassifier, make_expense, make_result

@@ -3,15 +3,18 @@ from datetime import datetime, time, timedelta
 
 import pytest
 
+from hari_lari_expense_tracking.brief import (
+    Brief,
+    Intent,
+    Item,
+    RefersTo,
+    Relation,
+    Role,
+    SpeechAct,
+)
 from hari_lari_expense_tracking.categories import Category1, Category2
 from hari_lari_expense_tracking.classifier import ClassificationResult
 from hari_lari_expense_tracking.config import Settings
-from hari_lari_expense_tracking.interpret import (
-    Intent,
-    Interpretation,
-    OpenQuestion,
-    Understanding,
-)
 from hari_lari_expense_tracking.pricing import Usage
 from hari_lari_expense_tracking.replies import find_amounts
 from hari_lari_expense_tracking.schema import (
@@ -25,6 +28,7 @@ from hari_lari_expense_tracking.schema import (
 )
 from hari_lari_expense_tracking.store import JsonlExpenseStore, JsonlMessageLog
 from hari_lari_expense_tracking.telegram import Message
+from hari_lari_expense_tracking.understand import Conversation, ReadBy, Reading
 
 GROUP_CHAT_ID = -1002223334445
 OWNER_CHAT_ID = 777001
@@ -115,54 +119,107 @@ class FakeClassifier:
         return self.result
 
 
-class FakeInterpreter:
-    """Reads a typed answer the way the model is asked to.
+def item(
+    amount_idr: int | None,
+    what: str | None = None,
+    *,
+    role: Role = Role.UNKNOWN,
+    the_rest: bool = False,
+    count: int = 1,
+    vendor: str | None = None,
+) -> Item:
+    return Item(
+        amount_idr=amount_idr,
+        the_rest=the_rest,
+        count=count,
+        vendor_hint=vendor,
+        category_hint=what,
+        role=role,
+    )
+
+
+def make_brief(
+    *,
+    speech_act: SpeechAct = SpeechAct.ANSWER,
+    intent: Intent | None = Intent.AGREES,
+    about: int | None = None,
+    items: list[Item] | None = None,
+    confidence: float = 0.9,
+    note: str = "",
+    **changes,
+) -> Brief:
+    """A Brief as the model would return it, saying only what a test needs."""
+    fields = {
+        "speech_act": speech_act,
+        "refers_to": RefersTo(message_id=about, expense_id=None, description=None),
+        "declared_count": None,
+        "items": items or [],
+        "stated_date": None,
+        "relation": Relation.UNSTATED,
+        "directives": [],
+        "intent": intent,
+        "confidence": confidence,
+        "note": note,
+    }
+    return Brief(**(fields | changes))
+
+
+class FakeUnderstander:
+    """Reads a message the way the model is asked to.
 
     The default is deliberately literal rather than clever, and refuses
     anything it cannot be sure of, so that a test which depends on a sentence
     being understood has to say what the reading is. Inferring meaning is the
     model's job and the point of not pretending a double can do it.
+
+    A caption is read as describing its photo and claiming nothing, and does
+    not use up a prepared reading, which belongs to the typed answers. What a
+    caption claims beyond that is given in `captions`, taken in turn.
     """
 
     AGREEMENT = ("same expense", "belong", "that is the one")
 
     def __init__(
         self,
-        understanding: Understanding | None = None,
-        readings: list[Understanding] | None = None,
+        brief: Brief | None = None,
+        readings: list[Brief] | None = None,
+        captions: list[Brief] | None = None,
     ) -> None:
-        self.understanding = understanding
+        self.brief = brief
         # Taken in turn, for an exchange that needs the same words read
         # differently the second time.
         self.readings = list(readings or [])
-        self.calls: list[tuple[list[OpenQuestion], str]] = []
+        self.captions = list(captions or [])
+        self.calls: list[Conversation] = []
 
-    async def __call__(self, questions, said: str) -> Interpretation:
-        self.calls.append((questions, said))
-        if self.readings:
-            understanding = self.readings.pop(0)
+    async def __call__(self, conversation: Conversation) -> Reading:
+        self.calls.append(conversation)
+        if conversation.has_photo and self.captions:
+            brief = self.captions.pop(0)
+        elif conversation.has_photo:
+            brief = make_brief(speech_act=SpeechAct.NEW_DOCUMENTS, intent=None)
+        elif self.readings:
+            brief = self.readings.pop(0)
         else:
-            understanding = self.understanding or self._literally(questions, said)
-        return Interpretation(understanding, make_usage())
+            brief = self.brief or self._literally(conversation)
+        return Reading(brief, make_usage(), ReadBy.MODEL)
 
-    def _literally(self, questions, said: str) -> Understanding:
+    def _literally(self, conversation: Conversation) -> Brief:
+        said = conversation.said
         figures = find_amounts(said)
         lowered = said.casefold()
+        about = conversation.questions[0].message_id if conversation.questions else None
         if len(figures) == 1:
-            intent, amount, sure = Intent.CORRECTS_THE_READING, figures[0], 0.95
-        elif any(phrase in lowered for phrase in self.AGREEMENT):
-            intent, amount, sure = Intent.AGREES, None, 0.95
-        else:
-            intent, amount, sure = Intent.UNCLEAR, None, 0.1
-        return Understanding(
-            is_an_answer=intent is not Intent.UNCLEAR,
-            answers_message_id=questions[0].message_id if questions else None,
-            intent=intent,
-            amount_idr=amount,
-            confidence=sure,
-            # Left empty so the pipeline's own wording is what gets asserted.
-            note="",
-        )
+            return make_brief(
+                intent=Intent.CORRECTS_THE_READING,
+                about=about,
+                items=[item(figures[0])],
+                confidence=0.95,
+            )
+        if any(phrase in lowered for phrase in self.AGREEMENT):
+            return make_brief(intent=Intent.AGREES, about=about, confidence=0.95)
+        # Left with an empty note so the pipeline's own wording is what gets asserted.
+        return make_brief(speech_act=SpeechAct.CHATTER, intent=None, about=about, confidence=0.1)
 
 
 def make_usage(model: str = "gpt-6-luna") -> Usage:

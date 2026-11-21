@@ -17,10 +17,10 @@ from datetime import date, timedelta
 from enum import StrEnum
 
 # Written the way the team writes amounts: "260000", "260.000", "Rp 260.000",
-# "260k", "260rb", "2,5jt".
+# "260k", "260rb", "2,5jt", "3.5j".
 _THOUSANDS = {"k", "rb", "ribu"}
-_MILLIONS = {"jt", "juta"}
-_AMOUNT = re.compile(r"^([\d.,]+)\s*(k|rb|ribu|jt|juta)?$")
+_MILLIONS = {"jt", "juta", "j"}
+_AMOUNT = re.compile(r"^([\d.,]+)\s*(k|rb|ribu|jt|juta|j)?$")
 
 # Below this an amount is ambiguous rather than small: nothing the cafe buys
 # costs a few hundred rupiah, so it is far likelier that the thousands were
@@ -156,8 +156,11 @@ def parse_amount(text: str) -> int | None:
 
 
 # A figure somewhere inside a sentence, with the units people write after it.
+# A unit has to end the word, so the 2 in "2kg" of coffee is not 2,000 rupiah,
+# and what follows may be punctuation but not more of a number, so the comma
+# in "286k, 30k" ends a figure while the one in "14:30" does not start one.
 _MONEY_IN_PROSE = re.compile(
-    r"(?<![\d.,:])(\d[\d.,]*)\s*(k|rb|ribu|jt|juta)?(?![\d.,:])", re.IGNORECASE
+    r"(?<![\d.,:])(\d[\d.,]*)\s*(?:(k|rb|ribu|jt|juta|j)\b)?(?![\d]|[.,:]\d)", re.IGNORECASE
 )
 
 # Below this a bare figure needs a unit or a separator before it counts as

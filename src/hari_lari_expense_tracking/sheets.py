@@ -37,6 +37,7 @@ from .store import (
     latest_for,
     latest_open_questions,
     question_asked_as,
+    recent,
     times_asked,
 )
 from .telegram import supports_permalinks
@@ -556,6 +557,9 @@ class SheetsWorkbook:
     def _times_asked(self, chat_id: int, message_id: int) -> int:
         return times_asked(self._read_log(), chat_id, message_id)
 
+    def _recent(self, chat_id: int, limit: int) -> list[MessageRecord]:
+        return recent(self._read_log(), chat_id, limit)
+
 
 class SheetsExpenseStore:
     """`ExpenseStore` over a `SheetsWorkbook`, off the event loop."""
@@ -603,6 +607,9 @@ class SheetsMessageLog:
 
     async def times_asked(self, chat_id: int, message_id: int) -> int:
         return await asyncio.to_thread(self._workbook._times_asked, chat_id, message_id)
+
+    async def recent(self, chat_id: int, limit: int) -> list[MessageRecord]:
+        return await asyncio.to_thread(self._workbook._recent, chat_id, limit)
 
 
 def service_account_email(settings: Settings) -> str | None:

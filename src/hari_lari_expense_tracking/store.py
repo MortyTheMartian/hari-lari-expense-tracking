@@ -130,6 +130,8 @@ class MessageLog(Protocol):
 
     async def times_asked(self, chat_id: int, message_id: int) -> int: ...
 
+    async def recent(self, chat_id: int, limit: int) -> list[MessageRecord]: ...
+
 
 class ExpenseStore(Protocol):
     async def load_expenses(self) -> list[ExpenseRecord]: ...
@@ -207,6 +209,20 @@ def times_asked(records: Iterable[MessageRecord], chat_id: int, message_id: int)
     )
 
 
+def recent(records: Iterable[MessageRecord], chat_id: int, limit: int) -> list[MessageRecord]:
+    """The last few messages in a chat, oldest first, each by its newest word.
+
+    In the order they were first logged, which is the order they reached the
+    group, so a question the bot asked sits after the receipt it was about
+    even when that receipt has been answered since.
+    """
+    newest: dict[tuple[int, int], MessageRecord] = {}
+    for record in records:
+        if record.chat_id == chat_id:
+            newest[record.key] = record
+    return list(newest.values())[-limit:] if limit > 0 else []
+
+
 class JsonlMessageLog:
     """Append-only log on disk, with the seen keys held in memory.
 
@@ -258,6 +274,9 @@ class JsonlMessageLog:
 
     async def times_asked(self, chat_id: int, message_id: int) -> int:
         return times_asked(self._records(), chat_id, message_id)
+
+    async def recent(self, chat_id: int, limit: int) -> list[MessageRecord]:
+        return recent(self._records(), chat_id, limit)
 
     def _records(self) -> list[MessageRecord]:
         if not self._path.exists():
@@ -342,6 +361,9 @@ class MemoryMessageLog:
 
     async def times_asked(self, chat_id: int, message_id: int) -> int:
         return times_asked(self.records, chat_id, message_id)
+
+    async def recent(self, chat_id: int, limit: int) -> list[MessageRecord]:
+        return recent(self.records, chat_id, limit)
 
 
 class MemoryExpenseStore:

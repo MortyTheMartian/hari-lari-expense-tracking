@@ -9,12 +9,19 @@ stores and a fake Telegram, so nothing is written anywhere and nothing is sent.
 The model's side is either recorded or live:
 
 - Recorded (the default): every photo carries the readings the classifier gave
-  it, and every typed answer the understanding the interpreter gave it. Free,
+  it, and a message may carry the Brief the understander gave it. Free,
   instant and exact, so the same case gives the same result until the code
-  changes. That is what makes a difference mean something.
+  changes. That is what makes a difference mean something. A message with no
+  recorded Brief is read as if there were no model: a caption claims nothing,
+  and typed text is left to the parser.
+- Live briefs (`--live-briefs`): the photos keep their recorded readings, and
+  the real understander reads every caption and typed message in the context
+  the replay has built up. A fraction of a cent a message, and how a change
+  to the understanding prompt is tried against history.
 - Live (`--live`): the real classifier reads the real photos, fetched from
-  Telegram by `file_id`. It costs money and varies run to run, and is how a
-  change to the prompt is tried against history. Replies are still not sent.
+  Telegram by `file_id`, and the real understander reads the words. It costs
+  money and varies run to run, and is how a change to the classifier prompt
+  is tried against history. Replies are still not sent.
 
 A case file::
 
@@ -33,7 +40,7 @@ A case file::
           "photo": {"file_id": "AgAC...", "readings": [ {Classification}, ... ]},
           "reply_to_question_about": 335,           # reply to the question the bot asked about 335
           "reply_to": 340,                          # or reply to a message by its id
-          "understanding": {Understanding}          # what the interpreter made of a typed answer
+          "brief": {Brief}                          # what the understander made of the words
         }
       ],
       "expect": {
@@ -61,15 +68,23 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from .brief import Brief
 from .classifier import ClassificationResult
 from .config import Settings
-from .interpret import Intent, Interpretation, OpenQuestion, Understanding
 from .outcome import Outcome
 from .pipeline import ExpensePipeline
 from .pricing import Usage
 from .schema import Action, Classification, ExpenseRecord
 from .store import MemoryExpenseStore, MemoryMessageLog, MessageRecord
 from .telegram import Message, Update
+from .understand import (
+    Conversation,
+    ReadBy,
+    Reading,
+    build_understander,
+    cannot_tell,
+    checked,
+)
 
 DEFAULT_CHAT_ID = -1007654321098
 OWNER_CHAT_ID = 999_999
@@ -107,7 +122,7 @@ class CaseMessage(_Strict):
     photo: CasePhoto | None = None
     reply_to: int | None = None
     reply_to_question_about: int | None = None
-    understanding: dict[str, Any] | list[dict[str, Any]] | None = None
+    brief: dict[str, Any] | None = None
 
 
 class RowExpect(_Strict):
@@ -255,31 +270,29 @@ class RecordedClassifier:
         return ClassificationResult(queue.popleft(), Usage("recorded", 0, 0, 0, 0))
 
 
-class RecordedInterpreter:
-    """Gives a typed answer the understanding it was recorded with."""
+class RecordedUnderstander:
+    """Gives a message the Brief it was recorded with, held to its text as the model's is."""
 
     def __init__(self) -> None:
-        self.script: deque[Understanding] = deque()
+        self.brief: Brief | None = None
         self.missed: list[str] = []
 
-    def expect(self, understandings: Iterable[Understanding]) -> None:
-        self.script = deque(understandings)
+    def expect(self, brief: Brief | None) -> None:
+        self.brief = brief
 
-    async def __call__(self, questions: list[OpenQuestion], said: str) -> Interpretation:
-        if self.script:
-            understanding = self.script.popleft()
-        else:
-            self.missed.append(said[:60])
-            # Not an answer, which is what saying nothing recorded comes to.
-            understanding = Understanding(
-                is_an_answer=False,
-                answers_message_id=None,
-                intent=Intent.UNCLEAR,
-                amount_idr=None,
-                confidence=0.0,
-                note="no understanding was recorded for this message",
-            )
-        return Interpretation(understanding, Usage("recorded", 0, 0, 0, 0))
+    async def __call__(self, conversation: Conversation) -> Reading:
+        usage = Usage("recorded", 0, 0, 0, 0)
+        if self.brief is None:
+            # A caption with nothing recorded loses only what it would tell the
+            # later stages, since the photo is read regardless; typed text with
+            # nothing recorded may be an answer that will now go unread.
+            if not conversation.has_photo:
+                self.missed.append(conversation.said[:60])
+            note = "no brief was recorded for this message"
+            return Reading(cannot_tell(note, conversation.has_photo), usage, ReadBy.FALLBACK)
+        brief, doubts = checked(self.brief, conversation)
+        self.brief = None
+        return Reading(brief, usage, ReadBy.MODEL, tuple(doubts))
 
 
 # --------------------------------------------------------------------------- #
@@ -377,13 +390,19 @@ def _update(
     return Update.model_validate({"update_id": number, "message": raw})
 
 
-async def run_case(case: Case, *, live_settings: Settings | None = None) -> ReplayResult:
-    """Play every message of a case, in order, and collect what happened."""
-    live = live_settings is not None
+async def run_case(
+    case: Case, *, live_settings: Settings | None = None, live_briefs: bool = False
+) -> ReplayResult:
+    """Play every message of a case, in order, and collect what happened.
+
+    `live_settings` makes the run live. With `live_briefs` only the words are
+    read live, and the photos keep their recorded readings.
+    """
+    live = live_settings is not None and not live_briefs
     settings = _settings(case, live_settings)
     telegram: ReplayTelegram
     classifier: Any
-    interpreter: Any
+    understander: Any
     closers: list[Any] = []
 
     recorded_readings: dict[str, list[Classification]] = {}
@@ -396,11 +415,10 @@ async def run_case(case: Case, *, live_settings: Settings | None = None) -> Repl
 
     if live:
         from .classifier import build_classifier
-        from .interpret import build_interpreter
         from .telegram import TelegramClient
 
         classifier = build_classifier(settings)
-        interpreter = build_interpreter(settings)
+        understander = build_understander(settings)
         if classifier is None:
             raise RuntimeError("a live replay needs OPENAI_API_KEY")
         source = TelegramClient(settings.telegram_bot_token)
@@ -408,7 +426,11 @@ async def run_case(case: Case, *, live_settings: Settings | None = None) -> Repl
         telegram = ReplayTelegram(source)
     else:
         classifier = RecordedClassifier(recorded_readings)
-        interpreter = RecordedInterpreter()
+        understander = RecordedUnderstander()
+        if live_briefs:
+            understander = build_understander(settings)
+            if understander is None:
+                raise RuntimeError("reading the words live needs OPENAI_API_KEY")
         telegram = ReplayTelegram()
 
     message_log = MemoryMessageLog()
@@ -419,7 +441,7 @@ async def run_case(case: Case, *, live_settings: Settings | None = None) -> Repl
         settings=settings,
         classifier=classifier,
         expenses=expenses,
-        interpreter=interpreter,
+        understander=understander,
     )
 
     deliveries: list[Delivery] = []
@@ -439,11 +461,9 @@ async def run_case(case: Case, *, live_settings: Settings | None = None) -> Repl
                         f"message {message.message_id} replied to the question about "
                         f"{message.reply_to_question_about}, which the bot did not ask"
                     )
-            if isinstance(interpreter, RecordedInterpreter):
-                scripted = message.understanding or []
-                interpreter.expect(
-                    Understanding.model_validate(item)
-                    for item in (scripted if isinstance(scripted, list) else [scripted])
+            if isinstance(understander, RecordedUnderstander):
+                understander.expect(
+                    Brief.model_validate(message.brief) if message.brief is not None else None
                 )
 
             before = len(telegram.sent)
@@ -462,12 +482,12 @@ async def run_case(case: Case, *, live_settings: Settings | None = None) -> Repl
 
     for missed in getattr(classifier, "missed", []):
         warnings.append(f"asked for a reading nobody recorded: {missed}")
-    for missed in getattr(interpreter, "missed", []):
-        warnings.append(f"asked to understand a message with no recorded understanding: {missed!r}")
+    for missed in getattr(understander, "missed", []):
+        warnings.append(f"asked to understand a message with no recorded brief: {missed!r}")
 
     return ReplayResult(
         case=case,
-        live=live,
+        live=live or live_briefs,
         deliveries=deliveries,
         rows=expenses.rows,
         records=list(message_log.records),
@@ -588,6 +608,50 @@ def _clip(text: str, width: int = 90) -> str:
     return one_line if len(one_line) <= width else one_line[: width - 1] + "…"
 
 
+def brief_line(brief: dict[str, Any]) -> str:
+    """A Brief from a trace, in one line: who it is for and what it claims."""
+    parts = [f"{brief.get('read_by', '?')}: {brief.get('speech_act')}"]
+    if brief.get("intent"):
+        parts.append(f"intent={brief['intent']}")
+    refers_to = brief.get("refers_to") or {}
+    if refers_to.get("message_id") or refers_to.get("expense_id"):
+        parts.append(f"about={refers_to.get('message_id') or refers_to.get('expense_id')}")
+    if brief.get("declared_count") is not None:
+        parts.append(f"count={brief['declared_count']}")
+
+    def item_text(item: dict[str, Any]) -> str:
+        amount = item.get("amount_idr")
+        text = str(amount) if amount is not None else "rest" if item.get("the_rest") else "?"
+        if item.get("count", 1) != 1:
+            text += f"x{item['count']}"
+        return f"{text}/{item.get('role', '?')}"
+
+    items = [item_text(item) for item in brief.get("items") or []]
+    if items:
+        parts.append("items=[" + ", ".join(items) + "]")
+    if brief.get("stated_date"):
+        parts.append(f"date={brief['stated_date']}")
+    if brief.get("relation") not in (None, "unstated"):
+        parts.append(f"relation={brief['relation']}")
+    for directive in brief.get("directives") or []:
+        count = f"({directive['count']})" if directive.get("count") else ""
+        parts.append(f"do={directive.get('kind')}{count}")
+    parts.append(f"conf={brief.get('confidence')}")
+    line = " ".join(parts)
+    for doubt in brief.get("doubts") or []:
+        line += f"\n        doubt: {doubt}"
+    return line
+
+
+def _brief_of(result: ReplayResult, message_id: int) -> dict[str, Any] | None:
+    # Matched on the trace's own message, because a replay of another receipt
+    # is recorded under that receipt with the trace of the message that set it off.
+    for record in reversed(result.records):
+        if record.trace and record.trace.get("message_id") == message_id:
+            return record.trace.get("brief")
+    return None
+
+
 def report(result: ReplayResult, problems: list[str], *, verbose: bool = True) -> str:
     case = result.case
     mode = "live" if result.live else "recorded"
@@ -600,6 +664,9 @@ def report(result: ReplayResult, problems: list[str], *, verbose: bool = True) -
             kind = "photo" if message.photo else "text"
             said = message.caption or message.text or ""
             lines.append(f"\n  #{message.message_id} @{message.sender} [{kind}] {_clip(said)}")
+            brief = _brief_of(result, message.message_id)
+            if brief is not None and brief.get("read_by") != "fallback":
+                lines.append(f"      brief {brief_line(brief)}")
             if delivery.error:
                 lines.append(f"      ERROR {delivery.error}")
             if delivery.outcome:

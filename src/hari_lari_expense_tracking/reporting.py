@@ -25,7 +25,7 @@ log = logging.getLogger(__name__)
 MAX_QUESTIONS = 2
 
 
-def _what_to_reply(verdict: Classification, match: Match | None = None) -> str:
+def what_to_reply(verdict: Classification, match: Match | None = None) -> str:
     """What would actually unblock this, said in one line.
 
     An amount nobody could read is the expensive case: one number settles both
@@ -263,7 +263,7 @@ class Reporting:
                 lines.append(f"  {when}  {record.summary}")
         if message.body:
             lines += ["", f"The sender wrote: {message.body}"]
-        lines += ["", _what_to_reply(verdict, match)]
+        lines += ["", what_to_reply(verdict, match)]
         return "\n".join(lines)
 
     async def _remember(

@@ -14,7 +14,7 @@ from .conftest import (
     GROUP_CHAT_ID,
     OWNER_CHAT_ID,
     FakeClassifier,
-    FakeInterpreter,
+    FakeUnderstander,
     make_expense,
     make_result,
     make_update,
@@ -31,7 +31,7 @@ def build(telegram, settings, stores, classifier) -> ExpensePipeline:
         settings=settings,
         classifier=classifier,
         expenses=expenses,
-        interpreter=FakeInterpreter(),
+        understander=FakeUnderstander(),
     )
 
 

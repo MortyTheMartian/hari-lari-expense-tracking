@@ -19,7 +19,7 @@ from .schema import (
 )
 
 if TYPE_CHECKING:
-    from .interpret import Part
+    from .brief import Part
 
 
 # Figures people quote come off bills rounded up to the thousand, so each part

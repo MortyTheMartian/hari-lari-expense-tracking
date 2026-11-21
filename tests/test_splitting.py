@@ -15,8 +15,8 @@ import json
 
 import pytest
 
+from hari_lari_expense_tracking.brief import Intent, Part, Role
 from hari_lari_expense_tracking.expenses import Share, divide
-from hari_lari_expense_tracking.interpret import Intent, Part, Understanding
 from hari_lari_expense_tracking.pipeline import ExpensePipeline
 from hari_lari_expense_tracking.schema import (
     Action,
@@ -30,7 +30,9 @@ from hari_lari_expense_tracking.telegram import Update
 from .conftest import (
     GROUP_CHAT_ID,
     FakeClassifier,
-    FakeInterpreter,
+    FakeUnderstander,
+    item,
+    make_brief,
     make_expense,
     make_result,
 )
@@ -190,21 +192,23 @@ def reads_the_share(classifier_by_share):
     return PerShare()
 
 
-def splits_into(*parts: Part) -> FakeInterpreter:
-    return FakeInterpreter(
-        Understanding(
-            is_an_answer=True,
-            answers_message_id=1,
+def splits_into(*parts: Part) -> FakeUnderstander:
+    """The model's reading of a division: one item per share, the rest left without a figure."""
+    return FakeUnderstander(
+        make_brief(
             intent=Intent.SPLITS_THE_EXPENSE,
-            amount_idr=None,
-            parts=list(parts),
+            about=1,
+            items=[
+                item(p.amount_idr, p.what, role=Role.BILL, the_rest=p.amount_idr is None)
+                for p in parts
+            ],
             confidence=0.95,
             note="Divided between the two workers.",
         )
     )
 
 
-def build(telegram, settings, stores, classifier, interpreter=None) -> ExpensePipeline:
+def build(telegram, settings, stores, classifier, understander=None) -> ExpensePipeline:
     messages, expenses = stores
     return ExpensePipeline(
         telegram=telegram,
@@ -212,7 +216,7 @@ def build(telegram, settings, stores, classifier, interpreter=None) -> ExpensePi
         settings=settings,
         classifier=classifier,
         expenses=expenses,
-        interpreter=interpreter if interpreter is not None else FakeInterpreter(),
+        understander=understander if understander is not None else FakeUnderstander(),
     )
 
 

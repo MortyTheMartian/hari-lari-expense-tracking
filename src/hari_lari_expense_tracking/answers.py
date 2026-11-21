@@ -4,20 +4,17 @@ import logging
 from datetime import UTC, datetime, timedelta
 
 from . import trace
+from .brief import Intent, Part
 from .classifier import ClassificationResult
 from .expenses import (
     build_expense,
 )
-from .interpret import (
-    Intent,
-    OpenQuestion,
-    Understanding,
-)
+from .listening import Heard, plainly, the_bill_among
 from .matching import MatchKind, find_match
 from .outcome import Outcome, message_from, stored_verdict
 from .pricing import Usage
 from .prompt import correction_caption
-from .replies import Answer, Reply, find_date, parse_reply, what_went_wrong
+from .replies import find_date, parse_reply, what_went_wrong
 from .reporting import MAX_QUESTIONS
 from .schema import (
     Action,
@@ -29,6 +26,7 @@ from .schema import (
 from .sheets import telegram_message_url
 from .store import MessageRecord
 from .telegram import Message
+from .understand import ReadBy, Reading
 
 log = logging.getLogger(__name__)
 
@@ -37,23 +35,6 @@ log = logging.getLogger(__name__)
 # enough to cover a batch being photographed one receipt at a time, short enough
 # that an unrelated question from the morning is not offered as the explanation.
 QUESTION_MEMORY = timedelta(minutes=30)
-
-
-def _plainly(reply: Reply) -> Intent | None:
-    """What the parser can tell on its own, free and instantly.
-
-    Only the unmistakable short answers. Anything that reads as prose is left
-    to the model, which is the whole reason this is not a keyword list.
-    """
-    if reply.answer is Answer.CONFIRM:
-        return Intent.AGREES
-    if reply.answer is Answer.ALONE:
-        return Intent.ITS_OWN_EXPENSE
-    if reply.answer is Answer.REJECT:
-        return Intent.NOT_AN_EXPENSE
-    if reply.answer is Answer.AMOUNT:
-        return Intent.CORRECTS_THE_READING
-    return None
 
 
 def _with_amount(verdict: Classification, amount_idr: int | None, said: str) -> Classification:
@@ -75,66 +56,6 @@ def _with_amount(verdict: Classification, amount_idr: int | None, said: str) -> 
             "note": f"{verdict.note} Corrected in the group: {said}.",
         }
     )
-
-
-def _question_answered(
-    reply: Reply, hinted: MessageRecord | None, questions: list[MessageRecord]
-) -> MessageRecord | None:
-    """Which open question an answer is about, or None when it is unclear.
-
-    An amount always describes a bill. A transfer's total is machine-printed on
-    a bank screenshot and is never the thing in doubt, and the question raised
-    about a transfer asks for the total of the bill that is missing from its
-    batch. So a figure is taken to that bill even when it was typed under the
-    transfer, which is what previously turned a 980 k transfer into a 260 k one.
-    """
-    if reply.amount_idr is not None or reply.candidates:
-        bill = _the_bill_among(hinted, questions)
-        if bill is not None:
-            return bill
-        if hinted is not None and not any(q.is_about_a_bill for q in questions):
-            # Nothing but transfers are open, so the figure is this one's own.
-            return hinted
-        return None
-
-    if hinted is not None:
-        return hinted
-    return questions[0] if len(questions) == 1 else None
-
-
-def _describe(question: MessageRecord) -> OpenQuestion:
-    """One waiting question, as it was put to the group.
-
-    Nothing is worked out again here. The reason a question was asked already
-    names everything an answer could be about, including the row a merge was
-    proposed with and both of its dates, so re-deriving that would only risk
-    saying something different from what the group was actually asked.
-    """
-    verdict = stored_verdict(question)
-    expense = verdict.expense if verdict is not None else None
-    return OpenQuestion(
-        message_id=question.message_id,
-        about=question.summary,
-        asked=question.detail,
-        amount_k_idr=int(expense.amount / 1000) if expense and expense.amount else None,
-    )
-
-
-def _the_bill_among(
-    preferred: MessageRecord | None, questions: list[MessageRecord]
-) -> MessageRecord | None:
-    """The bill question a figure belongs to, if there is no doubt which.
-
-    A transfer's total is machine-printed on a bank screenshot and is never the
-    thing in doubt, and the question raised about one asks for the total of the
-    bill missing from its batch. So a figure goes to the bill even when it was
-    typed under the transfer, which is what turned a 980 k transfer into a
-    260 k one.
-    """
-    if preferred is not None and preferred.is_about_a_bill:
-        return preferred
-    bills = [question for question in questions if question.is_about_a_bill]
-    return bills[0] if len(bills) == 1 else None
 
 
 def _confirmation(outcome: "Outcome", settled: list[str]) -> str:
@@ -159,41 +80,42 @@ def answer_notice(message: Message, asked: MessageRecord, outcome: str) -> str:
 class Answers:
     """What happens when someone replies to a question."""
 
-    async def _act_on_answer(self, message: Message) -> Outcome | None:
-        """Read a message as an answer to a question, if that is what it is.
+    async def _act_on_answer(self, message: Message, heard: Heard) -> Outcome | None:
+        """Act on a message as an answer to a question, if that is what it is.
 
         None when it is not an answer at all, so ordinary conversation falls
         through to the usual handling. Anyone in the group may answer, because
         whoever bought the thing knows what it cost, and waiting for the owner
         is what leaves a batch open; the owner is told afterwards instead.
+
+        A receipt already in the books that the message replies to is listed
+        first among `heard.questions`: replying to it reopens it, so the answer
+        is read against it, and its row is withdrawn only once the answer is
+        understood.
         """
-        if not message.body:
-            return None
-        questions = await self._open_questions()
-        targeted = await self._filed_receipt_replied_to(message, questions)
-        if targeted is not None:
-            # Replying to a receipt that is already in the books reopens it: it
-            # is listed with the waiting questions so the answer is read against
-            # it, and its row is withdrawn only once the answer is understood.
-            questions = [targeted, *questions]
-        stale = await self._already_settled(message, questions)
+        questions = heard.questions
+        targeted = heard.targeted
+        reading = heard.reading
+        stale = await self._already_settled(message, questions, heard.asked_as)
         if stale is not None:
             trace.note("already_settled", "told it was settled")
             return stale
         if not questions:
-            return await self._loose_follow_up(message) or await self._nothing_waiting(message)
+            return await self._loose_follow_up(message) or await self._nothing_waiting(
+                message, reading
+            )
 
-        asked, intent, amount = await self._understand(message, questions)
+        asked, intent, amount = self._understand(message, heard)
         trace.note(
             "understand_answer",
             intent.value if intent else "not an answer",
             answers=asked.message_id if asked else None,
             amount_idr=amount,
             open_questions=[question.message_id for question in questions],
-            read_by="model" if self._last_interpretation else "parser",
+            read_by=reading.read_by.value,
         )
         if asked is None:
-            return None if intent is None else await self._not_understood(message, intent)
+            return None if intent is None else await self._not_understood(message, reading)
 
         # Logged before anything is filed, so there is a record of what was
         # said and a redelivered message cannot apply the same answer twice.
@@ -207,7 +129,7 @@ class Answers:
             Action.ANSWERED,
             f"answers the question about message {asked.message_id}",
             question_message_id=asked.question_message_id,
-            usage=self._last_interpretation.usage if self._last_interpretation else None,
+            usage=reading.charged,
         )
 
         verdict = stored_verdict(asked)
@@ -239,8 +161,9 @@ class Answers:
 
         receipt = message_from(asked)
 
+        parts = reading.brief.parts
         if intent is Intent.SPLITS_THE_EXPENSE and await self._lists_the_open_bills(
-            receipt, verdict
+            receipt, verdict, parts
         ):
             # "260k Restoware, 99k Toko 39, ..." names bills already in the
             # books. That is "this pays these", not a division, and dividing it
@@ -249,7 +172,7 @@ class Answers:
             intent = Intent.AGREES
 
         if intent is Intent.SPLITS_THE_EXPENSE:
-            return await self._split(message, asked, verdict)
+            return await self._split(message, asked, verdict, parts)
 
         corrected = None
         if intent is Intent.CORRECTS_THE_READING and parse_reply(message.body).needs_reading:
@@ -311,7 +234,9 @@ class Answers:
         await self._tell_owner(answer_notice(message, asked, outcome.detail))
         return outcome
 
-    async def _lists_the_open_bills(self, receipt: Message, verdict: Classification) -> bool:
+    async def _lists_the_open_bills(
+        self, receipt: Message, verdict: Classification, parts: list[Part]
+    ) -> bool:
         """Whether the shares someone listed are the unpaid bills this transfer settles.
 
         Judged by what is in the books and not by how the answer was worded:
@@ -319,7 +244,6 @@ class Answers:
         be one of their amounts. A genuine division of a payment that happens
         to settle nothing is left to be divided.
         """
-        parts = self._last_interpretation.understanding.parts if self._last_interpretation else []
         incoming = verdict.expense
         if self._expenses is None or incoming is None or len(parts) < 2:
             return False
@@ -420,8 +344,8 @@ class Answers:
             return None
         return await self._log.latest_for(chat_id, int(tail))
 
-    async def _understand(
-        self, message: Message, questions: list[MessageRecord]
+    def _understand(
+        self, message: Message, heard: Heard
     ) -> tuple[MessageRecord | None, Intent | None, int | None]:
         """Which question a message answers, what it means, and any total.
 
@@ -429,74 +353,57 @@ class Answers:
         at all, so ordinary conversation falls through untouched. An intent
         without a question means it was meant as one and could not be used.
 
-        The plain cases are settled here for nothing: one question waiting and
-        a reply of "ok" or "260k" needs no help. Everything else is read by the
-        model, because three times a keyword list has thrown away an answer
-        that any person would have understood.
+        The plain cases were settled by the parser for nothing when the message
+        was heard: one question waiting and a reply of "ok" or "260k" needs no
+        help. Everything else was read by the model, because three times a
+        keyword list has thrown away an answer that any person would have
+        understood.
         """
-        self._last_interpretation = None
-        hinted = await self._question_replied_to(message, questions)
-        reply = parse_reply(message.body)
-        settled = _plainly(reply)
+        questions, hinted, reading = heard.questions, heard.hinted, heard.reading
+        brief = reading.brief
 
-        if settled is not None and not reply.needs_reading:
-            # Still by the rule that a figure describes a bill, so a total
-            # typed under a transfer corrects the bill missing from its batch.
-            routed = _question_answered(reply, hinted, questions)
-            if routed is not None:
-                return routed, settled, reply.amount_idr
+        if reading.read_by is ReadBy.PARSER:
+            routed = next(
+                (q for q in questions if q.message_id == brief.refers_to.message_id), None
+            )
+            return routed, brief.intent, brief.total_idr
 
-        if self._interpret is None:
+        if reading.read_by is ReadBy.FALLBACK:
             # No model to ask, so the parser's verdict stands or nothing does.
+            reply = parse_reply(message.body)
+            settled = plainly(reply)
             if settled is not None and hinted is not None:
                 return hinted, settled, reply.amount_idr
             # A reply to the question was meant as an answer even when it
             # cannot be used, so it is queried rather than passed over.
             return (None, Intent.UNCLEAR, None) if hinted is not None else (None, None, None)
 
-        understanding = await self._read_the_answer(message, questions, hinted)
-        if understanding.intent is Intent.SPLITS_THE_EXPENSE and not understanding.splits_cleanly:
+        if brief.intent is Intent.SPLITS_THE_EXPENSE and not brief.splits_cleanly:
             # Shares that cannot even be laid out are a misreading rather than
             # a division, and asking costs less than filing part of a payment.
             return None, Intent.UNCLEAR, None
-        if not understanding.is_sure:
+        if not brief.is_sure or not brief.is_an_answer:
             # Asked again when it was plainly meant for the bot, because the
             # person can then say more. Left alone when it was not: the group
             # is a working chat and most of what goes through it is people
-            # talking to each other.
-            if hinted is not None or understanding.is_an_answer:
+            # talking to each other. A reply to the question that reads as
+            # something else, a description of a document, is asked about too,
+            # because it carries nothing to act on.
+            if hinted is not None or brief.is_an_answer:
                 return None, Intent.UNCLEAR, None
             return None, None, None
 
         answered = next(
-            (
-                question
-                for question in questions
-                if question.message_id == understanding.answers_message_id
-            ),
-            hinted,
+            (q for q in questions if q.message_id == brief.refers_to.message_id), hinted
         )
-        if understanding.amount_idr is not None:
+        amount = brief.total_idr
+        if amount is not None:
             # By the same rule the parser follows: a figure describes a bill,
             # never the bank screenshot that reimbursed it.
-            answered = _the_bill_among(answered, questions) or answered
+            answered = the_bill_among(answered, questions) or answered
         if answered is None:
             return None, Intent.UNCLEAR, None
-        return answered, understanding.intent, understanding.amount_idr
-
-    async def _read_the_answer(
-        self, message: Message, questions: list[MessageRecord], hinted: MessageRecord | None
-    ) -> "Understanding":
-        """Put the waiting questions and the typed message to the model."""
-        assert self._interpret is not None
-        said = message.body
-        if hinted is not None:
-            # Which question they replied to is the strongest thing we know, so
-            # it is said rather than left to be inferred from the words.
-            said = f"{said}\n(typed as a reply to the question about message {hinted.message_id})"
-        interpretation = await self._interpret([_describe(q) for q in questions], said)
-        self._last_interpretation = interpretation
-        return interpretation.understanding
+        return answered, brief.intent, amount
 
     async def _asked_as(self, message: Message) -> MessageRecord | None:
         """The receipt a reply gesture points at, found by the question's id.
@@ -518,10 +425,12 @@ class Answers:
             return None
 
     async def _question_replied_to(
-        self, message: Message, questions: list[MessageRecord]
+        self, message: Message, questions: list[MessageRecord], asked: MessageRecord | None
     ) -> MessageRecord | None:
-        """The open question a reply points at, by way of the receipt it named."""
-        asked = await self._asked_as(message)
+        """The open question a reply points at, by way of the receipt it named.
+
+        `asked` is what `_asked_as` found for the bubble replied to, if any.
+        """
         if asked is None:
             # Replying to the receipt itself rather than to the bubble the bot
             # put under it is just as clear about which one is meant.
@@ -533,7 +442,7 @@ class Answers:
         return next((question for question in questions if question.key == asked.key), None)
 
     async def _already_settled(
-        self, message: Message, questions: list[MessageRecord]
+        self, message: Message, questions: list[MessageRecord], asked: MessageRecord | None
     ) -> Outcome | None:
         """An answer to a question that has since been answered by someone else.
 
@@ -541,7 +450,6 @@ class Answers:
         batch while another is still being typed. Saying what became of it is
         the only way to tell that apart from an answer that went nowhere.
         """
-        asked = await self._asked_as(message)
         if asked is None or any(question.key == asked.key for question in questions):
             return None
         await self._say_in_group(
@@ -556,21 +464,18 @@ class Answers:
             question_message_id=asked.question_message_id,
         )
 
-    async def _nothing_waiting(self, message: Message) -> Outcome | None:
+    async def _nothing_waiting(self, message: Message, reading: Reading) -> Outcome | None:
         """Someone answering when there is nothing left to answer.
 
         Staying silent here reads as agreement: the answer looks sent, and
         nothing says it was never used. It happens when a question has already
         been settled, when the bot was restarted, or when the photo it was
-        about never reached the books at all. The model is asked whether it was
-        being spoken to, because most of what goes through a working group chat
-        is not for the bot and replying to all of it would be worse than
-        silence.
+        about never reached the books at all. Only the model's word that the
+        bot was being spoken to is taken for it, because most of what goes
+        through a working group chat is not for the bot and replying to all of
+        it would be worse than silence.
         """
-        if self._interpret is None:
-            return None
-        interpretation = await self._interpret([], message.body)
-        if not interpretation.understanding.is_an_answer:
+        if reading.read_by is not ReadBy.MODEL or not reading.brief.is_an_answer:
             return None
         await self._say_in_group(
             message,
@@ -581,20 +486,18 @@ class Answers:
             message,
             Action.IGNORED,
             f"nothing was waiting to answer {message.body!r}",
-            usage=interpretation.usage,
+            usage=reading.charged,
         )
 
-    async def _not_understood(self, message: Message, intent: Intent) -> Outcome:
+    async def _not_understood(self, message: Message, reading: Reading) -> Outcome:
         """Say what is still missing, so the next answer can settle it."""
-        note = ""
-        if self._last_interpretation is not None:
-            note = self._last_interpretation.understanding.note
+        note = reading.brief.note if reading.read_by is ReadBy.MODEL else ""
         await self._say_in_group(message, note or what_went_wrong(parse_reply(message.body)))
         return await self._remember(
             message,
             Action.IGNORED,
             f"could not use the answer {message.body!r}: {note}",
-            usage=self._last_interpretation.usage if self._last_interpretation else None,
+            usage=reading.charged,
         )
 
     async def _read_again(self, asked: MessageRecord, said: str) -> ClassificationResult | None:

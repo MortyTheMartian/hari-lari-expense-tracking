@@ -65,6 +65,22 @@ class Usage:
             + self.output_tokens * rates.output
         ) / PER_MILLION
 
+    def plus(self, other: "Usage | None") -> "Usage":
+        """Two calls charged to one record, when both were made with the same model.
+
+        A different model's tokens cannot be priced at this one's rates, so
+        they are left off rather than charged wrongly.
+        """
+        if other is None or other.model != self.model:
+            return self
+        return Usage(
+            model=self.model,
+            input_tokens=self.input_tokens + other.input_tokens,
+            cached_input_tokens=self.cached_input_tokens + other.cached_input_tokens,
+            output_tokens=self.output_tokens + other.output_tokens,
+            reasoning_tokens=self.reasoning_tokens + other.reasoning_tokens,
+        )
+
     def summary(self) -> str:
         reasoning = f", {self.reasoning_tokens} reasoning" if self.reasoning_tokens else ""
         cached = f", {self.cached_input_tokens} cached" if self.cached_input_tokens else ""
