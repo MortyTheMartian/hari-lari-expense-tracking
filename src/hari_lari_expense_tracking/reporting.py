@@ -7,6 +7,7 @@ from . import trace
 from .classifier import ClassificationResult
 from .matching import Match
 from .outcome import Outcome, evidence_held
+from .plan import Plan
 from .pricing import Usage
 from .reconcile import Finding, Kind, Standing, figure
 from .schema import (
@@ -97,6 +98,11 @@ def _reply_to(conflict: Finding, verdict: Classification) -> str:
         )
     if conflict.kind is Kind.UNREADABLE:
         return f"Reply 'ok' to file {as_read}, or say which bill is wrong and what its total is."
+    if conflict.kind is Kind.MISSING_BILLS:
+        return (
+            "Send the missing bills and I will settle them with it, or reply 'alone' to "
+            "file this transfer as its own expense."
+        )
     return ""
 
 
@@ -135,7 +141,9 @@ class Reporting:
         match: Match | None = None,
         message_url: str | None = None,
         findings: Sequence[Finding] = (),
+        plan: Plan | None = None,
     ) -> Outcome:
+        """Put the receipt to the group. `plan` is what a yes will carry out."""
         if await self._log.times_asked(message.chat.id, message.message_id) >= MAX_QUESTIONS:
             return await self._park(message, result, photo_path, why, message_url)
         pending = await self._recent_questions(message)
@@ -155,6 +163,7 @@ class Reporting:
             result=result,
             message_url=message_url,
             question_message_id=question_message_id,
+            plan=plan,
         )
 
     async def _park(
@@ -336,11 +345,13 @@ class Reporting:
         message_url: str | None = None,
         question_message_id: int | None = None,
         usage: Usage | None = None,
+        plan: Plan | None = None,
     ) -> Outcome:
         verdict: Classification | None = result.classification if result else None
         photo = message.largest_photo
         if result is not None:
             usage = result.usage
+        trace.planned(plan.for_trace() if plan is not None else None)
         decisions = trace.current()
         await self._log.record(
             MessageRecord(
@@ -361,6 +372,7 @@ class Reporting:
                 confidence=verdict.confidence if verdict else 0.0,
                 classification=verdict.model_dump(mode="json") if verdict else None,
                 trace=decisions.snapshot(action.value, detail) if decisions else None,
+                plan=plan.model_dump(mode="json") if plan is not None else None,
                 model=usage.model if usage else "",
                 input_tokens=usage.input_tokens if usage else 0,
                 cached_input_tokens=usage.cached_input_tokens if usage else 0,

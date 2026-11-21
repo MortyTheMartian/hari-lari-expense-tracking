@@ -330,18 +330,21 @@ def make_update(
     from_bot: bool = False,
     reply_to: int | None = None,
     sent_days_ago: int = 0,
+    sent_minutes_later: int = 0,
 ) -> dict:
     """A Telegram update shaped the way the real API sends one.
 
     `sent_days_ago` puts the message on an earlier day, which is how a photo
     taken on Tuesday and discussed on Friday can be told apart at all.
+    `sent_minutes_later` moves it on within the afternoon, for anything that
+    waits by the group's clock.
     """
     message: dict = {
         "message_id": message_id,
         # 14:30 in Bali on the same day the fixture documents carry. A bill
         # with no receipt is dated by the day it reached the group, so a
         # message date adrift from the document date makes the two unmatchable.
-        "date": SENT_AT - sent_days_ago * 86_400,
+        "date": SENT_AT - sent_days_ago * 86_400 + sent_minutes_later * 60,
         "chat": {"id": chat_id, "type": "supergroup", "title": "Hari Lari Expenses"},
         "from": {
             "id": 555,

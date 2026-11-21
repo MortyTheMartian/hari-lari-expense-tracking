@@ -60,6 +60,9 @@ class Kind(StrEnum):
     DIVISION = "division"
     UNREADABLE = "unreadable"
     UNSURE = "unsure"
+    # Not compared here: raised by the planner when a transfer held for the
+    # bills its caption listed has waited long enough without them.
+    MISSING_BILLS = "missing_bills"
 
 
 @dataclass(frozen=True)
@@ -278,7 +281,7 @@ def _against_bills(claims: Brief, work: _Working) -> None:
         _against_a_total(figures, work, declared)
         return
 
-    figures = _without_a_total(figures, count + 1)
+    figures = without_a_total(figures, count + 1)
     stated = [item.amount_idr for item in figures if item.amount_idr is not None]
     if count == 1 and len(figures) >= 2:
         work.conflict(
@@ -291,7 +294,7 @@ def _against_bills(claims: Brief, work: _Working) -> None:
     _pair(figures, work)
 
 
-def _without_a_total(figures: list[Item], when_there_are: int | None) -> list[Item]:
+def without_a_total(figures: list[Item], when_there_are: int | None) -> list[Item]:
     """The figures without one that is only the others added up.
 
     "286k, 30k, 56k, total 372k" lists three bills, not four. Only dropped
@@ -466,7 +469,7 @@ def _against_a_transfer(claims: Brief, work: _Working) -> None:
 
     # The shares of one transfer are money sent as much as bought, so a share
     # the model marked 'transfer' is still a share.
-    shares = _without_a_total(list(claims.items), None)
+    shares = without_a_total(list(claims.items), None)
     if work.verdict.covers_several and len(shares) >= 2 and claims.relation not in _REPAYS:
         _divide(shares, work)
         return
@@ -483,7 +486,7 @@ def _against_a_transfer(claims: Brief, work: _Working) -> None:
 
     if not bills or any(item.the_rest for item in bills):
         return
-    bills = _without_a_total(bills, None)
+    bills = without_a_total(bills, None)
     total = sum(item.amount_idr or 0 for item in bills)
     covered = sum(item.count for item in bills)
     if abs(total - paid) <= ROUNDING_IDR_PER_PART * covered:

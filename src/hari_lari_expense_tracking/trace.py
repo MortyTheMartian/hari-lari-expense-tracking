@@ -14,9 +14,11 @@ keeps the functions that use it callable from tests and tools on their own.
 
 `brief` holds what the sender claimed (see `brief.py`), or null for a message
 with no words. `reconcile` holds how those claims compared with the photo (see
-`reconcile.py`), or null when no photo was read. `plan` is reserved for the
-stage that will produce it and is written as null until then, so the shape of
-a trace never changes under whoever is reading old rows.
+`reconcile.py`), or null when no photo was read. `plan` holds the plan behind
+the record it is written with (see `plan.py`): what filing did, or what a
+question proposed. It is null on a record no plan was made for, and on rows
+written before plans existed, so the shape of a trace never changes under
+whoever is reading old rows.
 """
 
 import json
@@ -143,3 +145,10 @@ def reconciled(result: dict[str, Any]) -> None:
     trace = _current.get()
     if trace is not None:
         trace.reconcile = _tidy(result)
+
+
+def planned(plan: dict[str, Any] | None) -> None:
+    """The plan behind the record about to be written, or None when there is none."""
+    trace = _current.get()
+    if trace is not None:
+        trace.plan = _tidy(plan) if plan is not None else None

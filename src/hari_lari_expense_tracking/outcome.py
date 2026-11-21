@@ -8,6 +8,7 @@ from typing import Protocol
 from pydantic import ValidationError
 
 from .classifier import ClassificationResult
+from .plan import Plan
 from .schema import (
     Action,
     Classification,
@@ -32,6 +33,17 @@ def stored_verdict(asked: MessageRecord) -> Classification | None:
         return Classification.model_validate(asked.classification)
     except ValidationError:
         log.warning("the reading stored for message %s no longer parses", asked.message_id)
+        return None
+
+
+def stored_plan(record: MessageRecord) -> Plan | None:
+    """The plan kept with a record: what was filed, or what a question proposed."""
+    if not record.plan:
+        return None
+    try:
+        return Plan.model_validate(record.plan)
+    except ValidationError:
+        log.warning("the plan stored for message %s no longer parses", record.message_id)
         return None
 
 

@@ -5,9 +5,9 @@ thread. Anyone in the group may give one, because whoever bought the thing
 knows what it cost, and waiting for the owner is what leaves a batch open.
 
 The case worth protecting is the batch: five bills and one transfer, with one
-bill too creased to read. The transfer is held back as a question, and the
-total typed in reply has to close the whole batch rather than just the bill it
-was about.
+bill too creased to read. The transfer is held back until that bill is
+settled, and the total typed in reply has to close the whole batch rather than
+just the bill it was about.
 """
 
 import json
@@ -188,9 +188,10 @@ async def the_batch_of_five(telegram, settings, stores):
     """The night of 4 November 2026, up to the point a person is needed.
 
     Four legible bills, one creased invoice nobody could read, and a transfer
-    of 979,712 reimbursing all five. The transfer is held back as a question
-    because the bills it can see only come to 722 k. Returns the pipeline and
-    the id of each of the two questions, since either is a place to answer.
+    of 979,712 reimbursing all five. The transfer is held, not filed, because
+    the bills it can see only come to 722 k and the creased one is still being
+    asked about. Returns the pipeline, the id of the question about the bill,
+    and the id of the transfer, since a reply under either is a place to answer.
     """
     legible = [(136_000, "DAPUR PRIMA"), (99_000, "TOKO 39"), (107_000, "BINTANG")]
     pipeline = build(telegram, settings, stores, FakeClassifier(make_result()))
@@ -235,9 +236,10 @@ async def the_batch_of_five(telegram, settings, stores):
         )
     )
     transfer = await send(pipeline, message_id=6, with_photo=True)
-    assert transfer.action is Action.ASKED_HUMAN, "held back rather than double counted"
+    assert transfer.action is Action.HELD, "held back rather than double counted"
+    assert telegram.last_question_id == bill_question, "and nothing was asked about it"
     assert len(rows(settings)) == 4, "no fifth row for the transfer"
-    return pipeline, bill_question, telegram.last_question_id
+    return pipeline, bill_question, 6
 
 
 def closed_cleanly(settings) -> list[dict]:
@@ -271,9 +273,9 @@ async def test_a_total_typed_under_the_transfer_still_corrects_the_bill(telegram
     describes a bill, because a transfer's total is machine-printed on a bank
     screenshot and is never the thing in doubt.
     """
-    pipeline, _, transfer_question = await the_batch_of_five(telegram, settings, stores)
+    pipeline, _, under_the_transfer = await the_batch_of_five(telegram, settings, stores)
 
-    outcome = await send(pipeline, message_id=7, text="260000", reply_to=transfer_question)
+    outcome = await send(pipeline, message_id=7, text="260000", reply_to=under_the_transfer)
 
     assert outcome.action is Action.CREATED_EXPENSE
     closed_cleanly(settings)
@@ -287,7 +289,7 @@ async def test_a_sentence_reclassifies_the_whole_expense(telegram, settings, sto
     back to the model with the sentence beside it rather than the figure being
     patched into a row that still says Unknown.
     """
-    pipeline, _, transfer_question = await the_batch_of_five(telegram, settings, stores)
+    pipeline, _, under_the_transfer = await the_batch_of_five(telegram, settings, stores)
     pipeline._classify = reread = FakeClassifier(
         make_result(
             document_type=DocumentType.BILL,
@@ -311,7 +313,7 @@ async def test_a_sentence_reclassifies_the_whole_expense(telegram, settings, sto
             "The Lunas/Restoware expense is 260k IDR for a kitchen knife. "
             "The total of the five bills are reimbursed by the single transfer."
         ),
-        reply_to=transfer_question,
+        reply_to=under_the_transfer,
     )
 
     image, caption = reread.calls[-1]
@@ -622,7 +624,7 @@ async def test_a_sentence_after_a_cold_start_still_reads_the_photo(telegram, set
     Without it the correction fell back to the typed figure and left the row
     saying Unknown.
     """
-    pipeline, _, transfer_question = await the_batch_of_five(telegram, settings, stores)
+    pipeline, _, under_the_transfer = await the_batch_of_five(telegram, settings, stores)
     for photo in settings.photo_dir.glob("*.jpg"):
         photo.unlink()
     telegram.downloaded.clear()
@@ -643,7 +645,7 @@ async def test_a_sentence_after_a_cold_start_still_reads_the_photo(telegram, set
         pipeline,
         message_id=7,
         text="The Restoware bill is 260k for a kitchen knife",
-        reply_to=transfer_question,
+        reply_to=under_the_transfer,
     )
 
     assert telegram.downloaded == ["large"], "fetched from Telegram by its file_id"
@@ -656,7 +658,7 @@ async def test_a_sentence_after_a_cold_start_still_reads_the_photo(telegram, set
 async def test_the_photo_on_disk_stands_in_when_telegram_cannot_be_reached(
     telegram, settings, stores
 ):
-    pipeline, _, transfer_question = await the_batch_of_five(telegram, settings, stores)
+    pipeline, _, under_the_transfer = await the_batch_of_five(telegram, settings, stores)
 
     async def unreachable(file_id: str) -> bytes:
         raise RuntimeError("telegram is down")
@@ -674,7 +676,7 @@ async def test_the_photo_on_disk_stands_in_when_telegram_cannot_be_reached(
         pipeline,
         message_id=7,
         text="The Restoware bill is 260k for a kitchen knife",
-        reply_to=transfer_question,
+        reply_to=under_the_transfer,
     )
 
     [(image, _)] = reread.calls
@@ -701,7 +703,7 @@ async def test_a_sentence_falls_back_to_its_figure_when_the_photo_is_gone(
     telegram, settings, stores
 ):
     """Losing the answer would be worse than filing a row short of detail."""
-    pipeline, _, transfer_question = await the_batch_of_five(telegram, settings, stores)
+    pipeline, _, under_the_transfer = await the_batch_of_five(telegram, settings, stores)
     for photo in settings.photo_dir.glob("*.jpg"):
         photo.unlink()
 
@@ -714,7 +716,7 @@ async def test_a_sentence_falls_back_to_its_figure_when_the_photo_is_gone(
         pipeline,
         message_id=7,
         text="The Restoware bill is 260k for a kitchen knife",
-        reply_to=transfer_question,
+        reply_to=under_the_transfer,
     )
 
     closed_cleanly(settings)
@@ -726,7 +728,7 @@ async def test_the_model_objecting_asks_again_rather_than_filing(telegram, setti
     Only the photo can say whether what was typed fits it, so when the
     re-reading says it does not, the figure is not filed on its own.
     """
-    pipeline, _, transfer_question = await the_batch_of_five(telegram, settings, stores)
+    pipeline, _, under_the_transfer = await the_batch_of_five(telegram, settings, stores)
     pipeline._classify = FakeClassifier(
         make_result(
             kind=MessageKind.INCONCLUSIVE,
@@ -740,7 +742,7 @@ async def test_the_model_objecting_asks_again_rather_than_filing(telegram, setti
         pipeline,
         message_id=7,
         text="The Restoware bill is 260k for a kitchen knife",
-        reply_to=transfer_question,
+        reply_to=under_the_transfer,
     )
 
     assert outcome.action is Action.ASKED_HUMAN
@@ -750,7 +752,7 @@ async def test_the_model_objecting_asks_again_rather_than_filing(telegram, setti
 
 async def test_the_cost_of_re_reading_is_recorded(telegram, settings, stores):
     """Corrections are cheap but not free, and the budget per expense is a cent."""
-    pipeline, _, transfer_question = await the_batch_of_five(telegram, settings, stores)
+    pipeline, _, under_the_transfer = await the_batch_of_five(telegram, settings, stores)
     pipeline._classify = FakeClassifier(
         make_result(
             document_type=DocumentType.BILL,
@@ -763,7 +765,7 @@ async def test_the_cost_of_re_reading_is_recorded(telegram, settings, stores):
         pipeline,
         message_id=7,
         text="The Restoware bill is 260k for a kitchen knife",
-        reply_to=transfer_question,
+        reply_to=under_the_transfer,
     )
 
     logged = [

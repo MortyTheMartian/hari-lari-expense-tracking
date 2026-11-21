@@ -72,6 +72,12 @@ class MessageRecord(BaseModel):
     # out. See `trace.py`. None for rows written before this column existed.
     trace: dict | None = None
 
+    # What filing this message did, or what a question about it proposed. See
+    # `plan.py`. An "ok" carries out the plan the question proposed instead of
+    # running every check again. None for rows written before this column
+    # existed, and for anything that was not filed or asked about.
+    plan: dict | None = None
+
     model: str = ""
     input_tokens: int = 0
     cached_input_tokens: int = 0
@@ -132,6 +138,8 @@ class MessageLog(Protocol):
 
     async def recent(self, chat_id: int, limit: int) -> list[MessageRecord]: ...
 
+    async def held(self) -> list[MessageRecord]: ...
+
 
 class ExpenseStore(Protocol):
     async def load_expenses(self) -> list[ExpenseRecord]: ...
@@ -191,6 +199,18 @@ def latest_for(
         if record.chat_id == chat_id and record.message_id == message_id:
             found = record
     return found
+
+
+def held(records: Iterable[MessageRecord]) -> list[MessageRecord]:
+    """Transfers still held for their bills, by the newest word on each.
+
+    Not limited in time as a question is: a held transfer has no row, so one
+    that dropped out of sight would be an expense missing from the books.
+    """
+    newest: dict[tuple[int, int], MessageRecord] = {}
+    for record in records:
+        newest[record.key] = record
+    return [record for record in newest.values() if record.action is Action.HELD]
 
 
 def times_asked(records: Iterable[MessageRecord], chat_id: int, message_id: int) -> int:
@@ -278,6 +298,9 @@ class JsonlMessageLog:
     async def recent(self, chat_id: int, limit: int) -> list[MessageRecord]:
         return recent(self._records(), chat_id, limit)
 
+    async def held(self) -> list[MessageRecord]:
+        return held(self._records())
+
     def _records(self) -> list[MessageRecord]:
         if not self._path.exists():
             return []
@@ -364,6 +387,9 @@ class MemoryMessageLog:
 
     async def recent(self, chat_id: int, limit: int) -> list[MessageRecord]:
         return recent(self.records, chat_id, limit)
+
+    async def held(self) -> list[MessageRecord]:
+        return held(self.records)
 
 
 class MemoryExpenseStore:

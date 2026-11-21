@@ -741,6 +741,81 @@ def _match_several_bills(
     )
 
 
+@dataclass(frozen=True)
+class StatedBills:
+    """The unpaid bills a transfer's caption lists, as far as they are on file."""
+
+    found: list[ExpenseRecord]
+    # Positions in the caption's list of the figures no unpaid bill answers to.
+    missing: list[int]
+
+
+def _names(hint: str | None, row: ExpenseRecord, recipients: RecipientBook) -> bool:
+    if not hint:
+        return False
+    words = {word for word in normalise_words(hint) if len(word) >= 3}
+    return any(
+        recipients.same(hint, party)
+        or bool(words & {word for word in normalise_words(party) if len(word) >= 3})
+        for party in row.parties
+    )
+
+
+def find_stated_bills(
+    stated: Sequence[tuple[int, str | None]],
+    incoming_date: date | None,
+    existing: Sequence[ExpenseRecord],
+    recipients: RecipientBook,
+    message_number: int | None = None,
+) -> StatedBills:
+    """One unpaid bill for each figure a transfer's caption lists as a bill it pays.
+
+    "260k Restoware, 99k toko 39, 136k dapur Prima, ..." says which bills the
+    transfer settles, so they are found by their figures rather than by
+    searching for sets that add up to the transfer: with sixteen unpaid bills
+    about, six different sets added up to that 980 k, and the bot asked which.
+
+    Each figure takes an unpaid bill near the transfer, in time or in the chat,
+    whose amount is the figure to within the thousand it was rounded to. A
+    bill whose payee the caption names beside the figure is preferred, then
+    the most recent, and no bill is taken twice. A figure with no such bill
+    is missing: its bill has not been sent yet, or was filed differently.
+    """
+    unpaid = sorted(
+        (
+            row
+            for row in existing
+            if is_ours(row.expense_id)
+            and row.has_bill
+            and not row.has_transfer
+            and (
+                _within_window(row.expense_date, incoming_date, BATCH_WINDOW)
+                or _is_recent(row, message_number)
+            )
+        ),
+        key=_recency,
+        reverse=True,
+    )
+    taken: set[str] = set()
+    found: list[ExpenseRecord] = []
+    missing: list[int] = []
+    for position, (amount_idr, vendor) in enumerate(stated):
+        figure_k = round_up_to_k_idr(amount_idr)
+        fits = [
+            row
+            for row in unpaid
+            if row.expense_id not in taken and abs(row.amount_k_idr - figure_k) <= 1
+        ]
+        named = [row for row in fits if _names(vendor, row, recipients)]
+        chosen = (named or fits or [None])[0]
+        if chosen is None:
+            missing.append(position)
+            continue
+        taken.add(chosen.expense_id)
+        found.append(chosen)
+    return StatedBills(found, missing)
+
+
 def _within_batch_window(
     existing: Sequence[ExpenseRecord], around: date | None
 ) -> list[ExpenseRecord]:

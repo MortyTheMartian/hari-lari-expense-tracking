@@ -134,17 +134,18 @@ def test_a_column_added_on_the_end_is_filled_in_rather_than_refused(log):
     that adds a column from needing the log emptied by hand first.
     """
     workbook, tab = log
-    tab.rows[0] = MESSAGE_LOG_COLUMNS[:-4]
-    tab.append_row(["" for _ in MESSAGE_LOG_COLUMNS[:-4]])
+    tab.rows[0] = MESSAGE_LOG_COLUMNS[:-5]
+    tab.append_row(["" for _ in MESSAGE_LOG_COLUMNS[:-5]])
 
     assert workbook._refresh_log_headers() == [
-        f"{MESSAGE_LOG_TAB} (added {', '.join(MESSAGE_LOG_COLUMNS[-4:])})"
+        f"{MESSAGE_LOG_TAB} (added {', '.join(MESSAGE_LOG_COLUMNS[-5:])})"
     ]
-    assert MESSAGE_LOG_COLUMNS[-4:] == [
+    assert MESSAGE_LOG_COLUMNS[-5:] == [
         "photo_path",
         "message_date",
         "file_id",
         "trace",
+        "plan",
     ], "each appended last, in the order it was added"
     assert tab.rows[0] == MESSAGE_LOG_COLUMNS
 
@@ -165,6 +166,17 @@ def test_a_row_written_before_traces_existed_reads_back_without_one(log):
 
     (read_back,) = workbook._read_log()
     assert read_back.trace is None
+
+
+def test_a_plan_is_stored_as_json_and_read_back_as_a_dict(log):
+    """A question keeps what it proposed, so an answer can carry it out."""
+    workbook, tab = log
+    plan = {"id": "plan_1a2b3c4d", "status": "ask", "steps": [{"kind": "merge", "rows": []}]}
+    workbook._record(a_question_about_a_photo(plan=plan))
+
+    assert tab.rows[-1][MESSAGE_LOG_COLUMNS.index("plan")].startswith("{")
+    (read_back,) = workbook._read_log()
+    assert read_back.plan == plan
 
 
 def test_columns_rearranged_under_existing_rows_is_reported_not_guessed(log):

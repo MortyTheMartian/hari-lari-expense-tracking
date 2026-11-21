@@ -111,6 +111,7 @@ def build_expense(
     received_on: date,
     comment: str = "",
     stated_on: date | None = None,
+    expense_id: str | None = None,
 ) -> ExpenseRecord:
     """A new row. The k IDR figure is computed here, never by the classifier.
 
@@ -119,6 +120,9 @@ def build_expense(
     the day it reached the group. A transfer arriving later moves the date to
     the day the money left, unless the date was typed, which is marked on the
     row so that it can tell.
+
+    `expense_id` is the id a plan gave the row before it was written, so the
+    row it filed is the row it planned around.
     """
     exact = incoming.amount_idr
     if exact is None:
@@ -144,7 +148,7 @@ def build_expense(
         # A date typed by hand needs no note: the printed one was not used.
         comment = _note(comment, misread)
     return ExpenseRecord(
-        expense_id=new_expense_id(expense_date, secrets.token_hex(3)),
+        expense_id=expense_id or new_expense_id(expense_date, secrets.token_hex(3)),
         expense_date=expense_date,
         category_1=incoming.category_1,
         category_2=incoming.category_2,

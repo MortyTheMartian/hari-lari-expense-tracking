@@ -34,6 +34,7 @@ from .store import (
     JsonlMessageLog,
     MessageLog,
     MessageRecord,
+    held,
     latest_for,
     latest_open_questions,
     question_asked_as,
@@ -112,6 +113,9 @@ MESSAGE_LOG_COLUMNS = [
     # Why the pipeline did what it did, as JSON: the route, each check and how
     # it came out. On the end for the same reason as `photo_path`.
     "trace",
+    # What filing did or a question proposed, as JSON, so that an answer can
+    # carry it out. On the end for the same reason as `photo_path`.
+    "plan",
 ]
 
 _MESSAGE_ID_COLUMN = MESSAGE_LOG_COLUMNS.index("message_id") + 1
@@ -521,7 +525,7 @@ class SheetsWorkbook:
 
     @staticmethod
     def _decode_classification(cell: str | None) -> dict | None:
-        """The one column holding JSON rather than a scalar."""
+        """A column holding JSON rather than a scalar."""
         if not cell:
             return None
         try:
@@ -536,6 +540,7 @@ class SheetsWorkbook:
             row = dict(zip(MESSAGE_LOG_COLUMNS, values, strict=False))
             row["classification"] = self._decode_classification(row.get("classification"))
             row["trace"] = self._decode_classification(row.get("trace"))
+            row["plan"] = self._decode_classification(row.get("plan"))
             # Blanks are what an unset number looks like in a cell, and they
             # are not what the model means by "absent".
             row = {key: value for key, value in row.items() if value != ""}
@@ -559,6 +564,9 @@ class SheetsWorkbook:
 
     def _recent(self, chat_id: int, limit: int) -> list[MessageRecord]:
         return recent(self._read_log(), chat_id, limit)
+
+    def _held(self) -> list[MessageRecord]:
+        return held(self._read_log())
 
 
 class SheetsExpenseStore:
@@ -610,6 +618,9 @@ class SheetsMessageLog:
 
     async def recent(self, chat_id: int, limit: int) -> list[MessageRecord]:
         return await asyncio.to_thread(self._workbook._recent, chat_id, limit)
+
+    async def held(self) -> list[MessageRecord]:
+        return await asyncio.to_thread(self._workbook._held)
 
 
 def service_account_email(settings: Settings) -> str | None:

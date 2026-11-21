@@ -11,7 +11,8 @@ from .expenses import (
 )
 from .listening import Heard, plainly, the_bill_among
 from .matching import MatchKind, find_match
-from .outcome import Outcome, message_from, stored_verdict
+from .outcome import Outcome, message_from, stored_plan, stored_verdict
+from .plan import Status
 from .pricing import Usage
 from .prompt import correction_caption
 from .replies import find_date, parse_reply, what_went_wrong
@@ -206,16 +207,22 @@ class Answers:
         # reading the spreadsheet rather than only to anyone reading the log.
         comment = f"{message.sender_label}: {message.body}"
 
+        resumed = None
+        if intent is Intent.AGREES:
+            resumed = await self._resume(receipt, corrected, asked, comment)
         if intent is Intent.ITS_OWN_EXPENSE:
             # Said of a transfer the bot suspected was reimbursing a bill: it is
             # its own expense, so it must not merge into anything.
             outcome = await self._create_regardless(
                 receipt, corrected, asked.photo_path, comment=comment
             )
+        elif resumed is not None:
+            outcome = resumed
         else:
-            # Agreeing means do what was proposed, which may be a merge rather
-            # than a new row, so matching runs and the same doubt is not raised
-            # again. A correction goes through matching afresh.
+            # Agreeing to a question whose plan no longer stands, or one asked
+            # before plans were kept, runs matching again with the doubt taken
+            # as settled. A correction goes through matching afresh.
+            plan = stored_plan(asked)
             outcome = await self._file_expense(
                 receipt,
                 corrected,
@@ -224,6 +231,7 @@ class Answers:
                 confirmed=intent is Intent.AGREES,
                 answered=True,
                 asked_why=asked.detail,
+                stated=tuple(plan.stated) if plan is not None else (),
             )
 
         settled = await self._reconsider_open_questions(receipt)
@@ -233,6 +241,42 @@ class Answers:
             await self._say_in_group(message, _confirmation(outcome, settled))
         await self._tell_owner(answer_notice(message, asked, outcome.detail))
         return outcome
+
+    async def _resume(
+        self, receipt: Message, result: ClassificationResult, asked: MessageRecord, comment: str
+    ) -> Outcome | None:
+        """Carry out what the question proposed, now that a person has agreed to it.
+
+        The plan was stored when the question was asked, so a yes does exactly
+        what it was a yes to, rather than running every check again against
+        books that may have moved and finding something else to ask. An answer
+        naming one of several candidate rows chooses that one. None when there
+        is no plan, or the rows it names have changed since: then the receipt
+        is matched again with the doubt taken as settled.
+        """
+        plan = stored_plan(asked)
+        incoming = result.classification.expense
+        if plan is None or plan.status is not Status.ASK or incoming is None:
+            return None
+        existing = await self._expenses.load_expenses()
+        plan = plan.naming(comment, existing, self._recipients, incoming.recipient)
+        stale = plan.stale_in(existing)
+        trace.note(
+            "resume",
+            "planned again" if stale else "carried out what the question proposed",
+            plan=plan.id,
+            why=stale or None,
+        )
+        if stale:
+            return None
+        return await self._carry_out(
+            receipt,
+            result,
+            asked.photo_path,
+            plan.ready(),
+            comment=comment,
+            stated_on=find_date(receipt.body, receipt.received_on),
+        )
 
     async def _lists_the_open_bills(
         self, receipt: Message, verdict: Classification, parts: list[Part]
@@ -580,6 +624,8 @@ class Answers:
             asked.photo_path,
             result=result,
             question_message_id=question_message_id,
+            # Still what a yes would do, so the next "ok" can carry it out.
+            plan=stored_plan(asked),
         )
 
     async def _create_regardless(
@@ -629,15 +675,7 @@ class Answers:
         for record in pending:
             if record.message_id == answered.message_id:
                 continue
-            verdict = stored_verdict(record)
-            if verdict is None or verdict.expense is None:
-                continue
-            outcome = await self._file_expense(
-                message_from(record),
-                ClassificationResult(verdict, Usage(self._model_name(), 0, 0, 0, 0)),
-                record.photo_path,
-                may_ask=False,
-            )
+            outcome = await self._replay(record)
             trace.note("replay", outcome.action.value, receipt=record.message_id)
             if outcome.action in (Action.SETTLED_MANY, Action.ENRICHED_EXPENSE):
                 settled.append(outcome.detail)

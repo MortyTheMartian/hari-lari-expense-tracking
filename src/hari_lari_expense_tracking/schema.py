@@ -110,6 +110,10 @@ class Action(StrEnum):
     # What the bot itself said in the group. Not a message it received: its id
     # is the bot's own message's, and `detail` names the message it replied to.
     BOT_SAID = "bot_said"
+    # A transfer kept off the books until the bills it pays are filed. Its
+    # reading and plan are on the record, and every later message replays it
+    # until it settles them or is filed or asked about (see `holding.py`).
+    HELD = "held for its bills"
 
 
 # --------------------------------------------------------------------------- #

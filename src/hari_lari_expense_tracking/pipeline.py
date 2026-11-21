@@ -9,32 +9,19 @@ message Telegram delivers twice never reaches it either.
 import asyncio
 import logging
 from collections.abc import Sequence
-from datetime import date
 
 from . import trace
 from .answers import Answers
 from .brief import Brief, Part, SpeechAct
 from .classifier import ClassificationResult
 from .config import Settings
-from .documents import Documents
-from .expenses import (
-    build_expense,
-    gap_note,
-    merge_evidence,
-    settle_with_early_transfer,
-    settle_with_transfer,
-)
+from .executing import Executing
+from .holding import Holding
 from .intake import EXPENSE_COMMAND, Intake
 from .listening import Heard, Listening
-from .matching import (
-    Match,
-    MatchKind,
-    find_early_transfer,
-    find_match,
-    recent_neighbours,
-    resolve_by_answer,
-)
-from .outcome import Classifier, Outcome, evidence_held, message_from, stored_verdict
+from .matching import recent_neighbours
+from .outcome import Classifier, Outcome, message_from, stored_plan, stored_verdict
+from .plan import Situation, Stated, Status, Waiting, plan_filing, stated_bills
 from .pricing import Usage
 from .prompt import expected_documents, neighbour_context
 from .recipients import RecipientBook
@@ -44,20 +31,18 @@ from .reporting import Reporting
 from .schema import (
     Action,
     DocumentType,
-    ExpenseRecord,
-    ExtractedExpense,
     MessageKind,
 )
 from .sheets import telegram_message_url
 from .splitting import Splitting
-from .store import ExpenseStore, MessageLog
+from .store import ExpenseStore, MessageLog, MessageRecord
 from .telegram import Message, TelegramClient, Update
 from .understand import Understander
 
 log = logging.getLogger(__name__)
 
 
-class ExpensePipeline(Intake, Listening, Reporting, Answers, Splitting, Documents):
+class ExpensePipeline(Intake, Listening, Reporting, Answers, Splitting, Executing, Holding):
     """One message at a time, from the webhook to a row, a question or nothing."""
 
     def __init__(
@@ -127,6 +112,18 @@ class ExpensePipeline(Intake, Listening, Reporting, Answers, Splitting, Document
                 Action.DUPLICATE_MESSAGE, f"message {message.message_id} already handled"
             )
 
+        outcome = await self._take_in(message)
+        # Whatever this message was, the books or the clock may have moved for
+        # a transfer held for its bills. Its own outcome stands either way: it
+        # is already logged, and the next message looks at the held ones again.
+        try:
+            await self._release_held(message)
+        except Exception:
+            log.exception("replaying the held transfers after %s failed", message.message_id)
+        return outcome
+
+    async def _take_in(self, message: Message) -> Outcome:
+        """A new message from the group, read and acted on."""
         # Every message with words is read once, caption or typed, and where it
         # goes is decided by what it says rather than by what is attached.
         heard = await self._hear(message)
@@ -261,15 +258,7 @@ class ExpensePipeline(Intake, Listening, Reporting, Answers, Splitting, Document
         )
         if question is None:
             return
-        verdict = stored_verdict(question)
-        if verdict is None or verdict.expense is None:
-            return
-        replayed = await self._file_expense(
-            message_from(question),
-            ClassificationResult(verdict, Usage(self._model_name(), 0, 0, 0, 0)),
-            question.photo_path,
-            may_ask=False,
-        )
+        replayed = await self._replay(question)
         trace.note("replay", replayed.action.value, receipt=named)
         if replayed.action in (
             Action.SETTLED_MANY,
@@ -350,6 +339,7 @@ class ExpensePipeline(Intake, Listening, Reporting, Answers, Splitting, Document
             photo_path,
             comment=reconciled.comment,
             division=reconciled.division,
+            stated=() if reconciled.division else stated_bills(brief, verdict.document_type),
         )
 
     async def _file_expense(
@@ -363,294 +353,145 @@ class ExpensePipeline(Intake, Listening, Reporting, Answers, Splitting, Document
         asked_why: str = "",
         may_ask: bool = True,
         division: Sequence[Part] = (),
+        stated: Sequence[Stated] = (),
+        waiting: Waiting | None = None,
     ) -> Outcome:
-        """Create a row, complete one, recognise one we have, or ask.
+        """Plan what this reading does to the books, then do it, or ask first.
 
         `confirmed` means a person has already agreed to what was proposed, so
-        raising the question again would only ask the same thing twice. What
-        they agreed to is whatever was proposed, and matching is deterministic,
-        so running it again recovers the proposal rather than it having to be
-        carried around in the message log.
+        raising the question again would only ask the same thing twice. An "ok"
+        normally carries out the plan the question stored (see `_resume`); this
+        is the way back when that plan no longer stands, and matching is
+        deterministic, so it recovers the same proposal from the books as they
+        are now.
 
-        `answered` is wider: a person said something about this receipt, agreeing
-        or not, so the gates that put the question (bills still waiting, a match
-        in doubt) are not raised again, and nor is reconcile, which only ever
-        sees a fresh reading. `asked_why`
-        is what was asked, and a match that comes back with the same reason is
-        the same question, so it is taken as settled by the answer.
+        `answered` is wider: a person said something about this receipt,
+        agreeing or not, so the question they answered is not raised again, a
+        transfer is not held back for its bills, and reconcile, which only ever
+        sees a fresh reading, does not run. `asked_why` is what was asked, and a
+        match that comes back with the same reason is the same question, so it
+        is taken as settled by the answer.
 
         `may_ask` is False when this is a replay of a receipt that was already
         waiting, run because something else changed. A replay may settle or
         merge, since that is what it is for, but it never asks, and it never
         files a receipt as new: nobody has said yes to that one.
 
-        `division` is the shares the caption divided one payment into. It is
-        carried out only for a payment the books do not already hold: a copy
-        sent twice is still a duplicate, and one that pays bills on file
-        settles them, since those bills already carry the categories.
+        `division` is the shares the caption divided one payment into, and
+        `stated` the bills a transfer's caption says it pays. `waiting` is
+        what a held transfer is replayed with; for a transfer just arrived it
+        is worked out here, from the bills still being asked about.
         """
-        incoming = result.classification.expense
-        assert incoming is not None  # guaranteed by the Classification validator
-        if result.classification.more_expenses:
-            trace.note("file", "several bills on one photo", confirmed=confirmed)
-            return await self._file_documents(
-                message, result, photo_path, comment, confirmed, answered, asked_why, may_ask
-            )
-        document_type = result.classification.document_type
+        verdict = result.classification
+        assert verdict.expense is not None  # guaranteed by the Classification validator
         url = telegram_message_url(message.chat.id, message.message_id)
         stated_on = find_date(message.body, message.received_on)
+        if (
+            waiting is None
+            and may_ask
+            and not confirmed
+            and not answered
+            and not verdict.more_expenses
+            and verdict.document_type is DocumentType.TRANSFER_RECEIPT
+        ):
+            waiting = Waiting(bills=await self._bills_asked_about(message))
 
-        match = await self._match(message, incoming, document_type, stated_on)
+        planned = plan_filing(
+            verdict,
+            Situation(
+                existing=await self._expenses.load_expenses(),
+                recipients=self._recipients,
+                message_id=message.message_id,
+                url=url,
+                received_on=message.received_on,
+                stated_on=stated_on,
+                caption=message.body,
+                comment=comment,
+                confirmed=confirmed,
+                answered=answered,
+                asked_why=asked_why,
+                may_ask=may_ask,
+                may_file_new=may_ask,
+                division=tuple(division),
+                stated=tuple(stated),
+                waiting=waiting,
+            ),
+        )
+        plan, match = planned.plan, planned.match
+        if match is not None:
+            trace.note(
+                "match",
+                match.kind.value,
+                reason=match.reason,
+                expense=match.expense.expense_id if match.expense else None,
+                candidates=[candidate.expense_id for candidate in match.candidates],
+                stated_on=stated_on.isoformat() if stated_on else None,
+                confirmed=confirmed,
+            )
         trace.note(
-            "match",
-            match.kind.value,
-            reason=match.reason,
-            expense=match.expense.expense_id if match.expense else None,
-            candidates=[candidate.expense_id for candidate in match.candidates],
-            stated_on=stated_on.isoformat() if stated_on else None,
-            confirmed=confirmed,
+            "plan",
+            plan.status.value,
+            reason=plan.reason,
+            steps=[step.kind.value for step in plan.steps],
+            plan=plan.id,
         )
 
-        if match.kind is MatchKind.DUPLICATE:
+        if plan.status is Status.DUPLICATE:
             return await self._remember(
                 message,
                 Action.DUPLICATE_EXPENSE,
-                match.reason,
+                plan.reason,
                 photo_path,
                 result=result,
-                expense_id=match.expense.expense_id if match.expense else None,
+                expense_id=plan.expense_id,
                 message_url=url,
+                plan=plan,
             )
-
-        if division and match.kind is MatchKind.NEW:
-            return await self._divide_as_stated(message, result, photo_path, division)
-
-        if (
-            match.kind is MatchKind.NEW
-            and document_type is DocumentType.TRANSFER_RECEIPT
-            and not confirmed
-            and not answered
-        ):
-            # A transfer cannot be ruled unrelated while a bill nobody could
-            # read is still waiting, because that bill is the likeliest thing
-            # it paid for. Filing it anyway counts the reimbursement twice.
-            waiting = [
-                question for question in await self._open_questions() if question.is_about_a_bill
-            ]
-            trace.note("gate:bills_waiting", "ask" if waiting else "pass", waiting=len(waiting))
-            if waiting and not may_ask:
-                return self._left_waiting("bills are still waiting to be read")
-            if waiting:
-                return await self._ask_human(
-                    message,
-                    result,
-                    photo_path,
-                    f"{len(waiting)} bill(s) are still waiting to be read, so this transfer "
-                    "may be reimbursing one of them rather than being an expense of its own",
-                    match=match,
-                    message_url=url,
-                )
-
-        # The same reason as the question a person has just answered is the same
-        # question, however the answer was worded, so it is settled rather than
-        # raised again. A different reason is a new doubt and is asked.
-        repeated = answered and match.kind is MatchKind.ASK and match.reason in asked_why
-        if match.kind is MatchKind.ASK and not confirmed and not repeated:
-            trace.note("gate:match", "ask", reason=match.reason)
-            if not may_ask:
-                return self._left_waiting(match.reason)
+        if plan.status is Status.WAIT:
+            return self._left_waiting(plan.reason)
+        if plan.status is Status.ASK:
             return await self._ask_human(
-                message, result, photo_path, match.reason, match=match, message_url=url
-            )
-        if confirmed or repeated:
-            match = resolve_by_answer(match, comment, self._recipients, incoming.recipient)
-            trace.note("resolve_by_answer", match.kind.value, reason=match.reason)
-
-        if match.kind is MatchKind.SETTLE_MANY or (
-            match.kind is MatchKind.ASK and match.settles_together
-        ):
-            gap = gap_note(match.candidates, incoming.amount)
-            for candidate in match.candidates:
-                await self._expenses.update_expense(
-                    settle_with_transfer(
-                        candidate,
-                        incoming,
-                        url,
-                        self._recipients,
-                        stated_on,
-                        message.received_on,
-                        gap,
-                    )
-                )
-            return await self._remember(
                 message,
-                Action.SETTLED_MANY,
-                match.reason,
+                result,
                 photo_path,
-                result=result,
-                expense_id=match.candidates[0].expense_id,
+                plan.reason,
+                match=match,
                 message_url=url,
+                findings=planned.findings,
+                plan=plan,
             )
-
-        if not may_ask and match.kind is MatchKind.NEW:
-            return self._left_waiting("it matches nothing yet, and nobody has said yes to it")
-
-        row, merged = await self._merge_or_create(
-            message, incoming, document_type, match, url, stated_on, comment, taken=set()
+        return await self._carry_out(
+            message, result, photo_path, plan, comment=comment, stated_on=stated_on
         )
-        trace.note("file", "merged into a row" if merged else "new row", expense=row.expense_id)
-        if merged:
-            return await self._remember(
-                message,
-                Action.ENRICHED_EXPENSE,
-                # What happened, not why it was ever in doubt. The doubt is
-                # already recorded against the question that was asked, and
-                # repeating it back as a confirmation reads like being asked
-                # the same thing twice.
-                f"{row.expense_id}: {row.amount_k_idr} k IDR to {row.vendor} "
-                f"now has {evidence_held(row)}",
-                photo_path,
-                result=result,
-                expense_id=row.expense_id,
-                message_url=url,
-            )
 
-        detail = f"{row.expense_id}: {row.amount_k_idr} k IDR to {row.vendor}"
-        if document_type is DocumentType.BILL:
-            detail += await self._settle_early_transfer([row], message)
-        return await self._remember(
-            message,
-            Action.CREATED_EXPENSE,
-            detail,
-            photo_path,
-            result=result,
-            expense_id=row.expense_id,
-            message_url=url,
+    async def _bills_asked_about(self, message: Message) -> tuple[int, ...]:
+        """The bills still being asked about, which a transfer arriving now may be paying."""
+        return tuple(
+            question.message_id
+            for question in await self._open_questions()
+            if question.is_about_a_bill and question.message_id != message.message_id
+        )
+
+    async def _replay(self, record: MessageRecord) -> Outcome:
+        """A receipt still waiting, run again from its stored reading because the books changed.
+
+        It costs nothing, since the reading was logged rather than read again,
+        and it may settle or merge but never asks or files anything new. The
+        bills a transfer's caption listed come back from its stored plan.
+        """
+        verdict = stored_verdict(record)
+        if verdict is None or verdict.expense is None:
+            return Outcome(Action.IGNORED, f"nothing stored to replay for {record.message_id}")
+        plan = stored_plan(record)
+        return await self._file_expense(
+            message_from(record),
+            ClassificationResult(verdict, Usage(self._model_name(), 0, 0, 0, 0)),
+            record.photo_path,
+            may_ask=False,
+            stated=tuple(plan.stated) if plan is not None else (),
         )
 
     def _left_waiting(self, why: str) -> Outcome:
         """What a replay returns instead of asking: nothing changes, nothing is said."""
         trace.note("replay", "left waiting", why=why)
         return Outcome(Action.IGNORED, f"left waiting: {why}")
-
-    async def _match(
-        self,
-        message: Message,
-        document: ExtractedExpense,
-        document_type: DocumentType,
-        stated_on: date | None,
-        existing: list[ExpenseRecord] | None = None,
-    ) -> Match:
-        """What the books say about one document, read afresh unless rows are handed in."""
-        if existing is None:
-            existing = await self._expenses.load_expenses()
-        return find_match(
-            document,
-            document_type,
-            existing,
-            self._recipients,
-            message.received_on,
-            stated_on,
-            caption=message.body,
-            message_number=message.message_id,
-        )
-
-    async def _merge_or_create(
-        self,
-        message: Message,
-        document: ExtractedExpense,
-        document_type: DocumentType,
-        match: Match,
-        url: str,
-        stated_on: date | None,
-        comment: str,
-        taken: set[str],
-    ) -> tuple[ExpenseRecord, bool]:
-        """Carry out a match: add the document to the row it belongs to, or start one.
-
-        A question that named one expense to merge with becomes that merge once
-        someone says yes, which is what "ok" to it has to mean: filing a second
-        row instead is the double count the question was raised about. `taken`
-        holds the rows this photo has already merged into, so two bills on one
-        page never pile onto the same row. Returns the row and whether it was merged.
-        """
-        target = match.expense if match.kind in (MatchKind.ENRICH, MatchKind.ASK) else None
-        if target is not None and target.expense_id not in taken:
-            taken.add(target.expense_id)
-            row = merge_evidence(
-                target,
-                document,
-                document_type,
-                url,
-                self._recipients,
-                stated_on,
-                message.received_on,
-            )
-            await self._expenses.update_expense(row)
-            return row, True
-        row = build_expense(
-            document,
-            document_type,
-            self._recipients,
-            message_url=url,
-            received_on=message.received_on,
-            comment=comment,
-            stated_on=stated_on,
-        )
-        await self._expenses.append_expense(row)
-        return row, False
-
-    async def _settle_early_transfer(self, arrived: list[ExpenseRecord], message: Message) -> str:
-        """Pair freshly filed bills with a transfer that was sent before them.
-
-        Returns a sentence to append to what was done, or nothing. The transfer
-        was filed as an expense of its own when it arrived, since no bill
-        existed to settle; once its bills are in, that row is the batch counted
-        a second time, so each bill takes its evidence and the row goes.
-        """
-        if not arrived:
-            return ""
-        existing = await self._expenses.load_expenses()
-        early = find_early_transfer(arrived, existing, self._recipients)
-        if early is None:
-            return ""
-        trace.note(
-            "early_transfer",
-            "bills settled by an earlier transfer",
-            transfer=early.transfer.expense_id,
-            bills=[bill.expense_id for bill in early.bills],
-        )
-        record = await self._record_at(early.transfer.transfer_photo_url, message.chat.id)
-        verdict = stored_verdict(record) if record is not None else None
-        # What the transfer really was, to the rupiah, when its reading is
-        # still in the log; otherwise the thousand its row was rounded up to.
-        paid = (
-            verdict.expense.amount
-            if verdict is not None and verdict.expense is not None
-            else early.transfer.amount_k_idr * 1000
-        )
-        gap = gap_note(early.bills, paid)
-        for bill in early.bills:
-            await self._expenses.update_expense(
-                settle_with_early_transfer(bill, early.transfer, self._recipients, gap)
-            )
-        # Last, because deleting a sheet row moves every row beneath it and the
-        # updates above go by row number.
-        await self._expenses.delete_expense(early.transfer)
-
-        ids = ", ".join(bill.expense_id for bill in early.bills)
-        if record is not None and verdict is not None:
-            await self._remember(
-                message_from(record),
-                Action.SETTLED_MANY,
-                f"settled {len(early.bills)} bills that arrived after it: {ids}",
-                record.photo_path,
-                result=ClassificationResult(verdict, Usage(self._model_name(), 0, 0, 0, 0)),
-                expense_id=early.bills[0].expense_id,
-                message_url=record.message_url,
-            )
-        return (
-            f"; settled by the earlier transfer {early.transfer.expense_id} "
-            f"({early.transfer.amount_k_idr} k IDR), whose row is replaced by "
-            f"these {len(early.bills)}"
-        )
