@@ -32,7 +32,7 @@ from openai import AsyncOpenAI
 
 from .brief import Brief, Intent, Item, RefersTo, Relation, Role, SpeechAct
 from .pricing import Usage
-from .replies import find_amounts, find_date, parse_amount
+from .replies import find_amounts, find_date, parse_amount, without_dates
 
 if TYPE_CHECKING:
     from .config import Settings
@@ -240,9 +240,10 @@ _COUNT_WORDS = {
 
 
 def _count_written(said: str, count: int) -> bool:
+    # "transfer receipt 2 nov 2026" states a day, not two documents.
     words = _COUNT_WORDS.get(count, ())
     pattern = rf"(?<![\d.,]){count}(?![\d.,]\d|\d)" + "".join(rf"|\b{word}\b" for word in words)
-    return re.search(pattern, said, re.IGNORECASE) is not None
+    return re.search(pattern, without_dates(said), re.IGNORECASE) is not None
 
 
 _EXPENSE_ID = re.compile(r"exp_\d{8}_[0-9a-f]{6}", re.IGNORECASE)

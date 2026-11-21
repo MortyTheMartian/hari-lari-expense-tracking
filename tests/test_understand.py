@@ -282,6 +282,19 @@ def test_a_count_nobody_stated_is_dropped():
     assert doubts == ["dropped a count of 3, which the message does not state"]
 
 
+def test_the_day_of_a_date_is_not_a_count():
+    """Message 167, read live as two documents because of the '2' in the date."""
+    read = documents(declared_count=2)
+
+    brief, doubts = checked(
+        read,
+        caption("Building materials bill, transfer receipt 2 nov 2026", sent_on=date(2026, 11, 3)),
+    )
+
+    assert brief.declared_count is None
+    assert "dropped a count of 2, which the message does not state" in doubts
+
+
 @pytest.mark.parametrize("said", ["empat nota", "4 bills", "four bills"])
 def test_a_count_written_in_either_language_is_kept(said):
     brief, doubts = checked(documents(declared_count=4), caption(said))

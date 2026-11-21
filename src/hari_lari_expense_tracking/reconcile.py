@@ -464,8 +464,11 @@ def _against_a_transfer(claims: Brief, work: _Working) -> None:
     bills = [item for item in claims.items if item.role is not Role.TRANSFER]
     sent = [item for item in claims.items if item.role is Role.TRANSFER and item.amount_idr]
 
-    if work.verdict.covers_several and len(bills) >= 2 and claims.relation not in _REPAYS:
-        _divide(bills, work)
+    # The shares of one transfer are money sent as much as bought, so a share
+    # the model marked 'transfer' is still a share.
+    shares = _without_a_total(list(claims.items), None)
+    if work.verdict.covers_several and len(shares) >= 2 and claims.relation not in _REPAYS:
+        _divide(shares, work)
         return
 
     for item in sent:

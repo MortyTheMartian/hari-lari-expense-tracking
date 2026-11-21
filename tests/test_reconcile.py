@@ -346,6 +346,31 @@ def test_shares_the_caption_gives_divide_the_payment():
     ]
 
 
+@pytest.mark.parametrize("role", [Role.TRANSFER, Role.UNKNOWN])
+def test_shares_marked_as_money_sent_still_divide_the_payment(role):
+    """How the model read message 84's caption live: both wages as 'transfer'."""
+    brief = caption(
+        item(3_500_000, "kitchen worker", role=role),
+        item(3_500_000, "construction worker", role=role),
+    )
+
+    result = reconcile(brief, a_combined_wage_transfer(confidence=0.98).classification, THRESHOLD)
+
+    assert [p.amount_idr for p in result.division] == [3_500_000, 3_500_000]
+
+
+def test_a_stated_total_beside_the_shares_is_not_a_share():
+    brief = caption(
+        item(7_000_000, "wages", role=Role.TRANSFER),
+        item(3_500_000, "kitchen worker", role=Role.BILL),
+        item(3_500_000, "construction worker", role=Role.BILL),
+    )
+
+    result = reconcile(brief, a_combined_wage_transfer(confidence=0.98).classification, THRESHOLD)
+
+    assert [p.what for p in result.division] == ["kitchen worker", "construction worker"]
+
+
 def test_shares_that_do_not_add_up_are_a_conflict_naming_them():
     brief = caption(
         item(3_500_000, "kitchen worker", role=Role.BILL),

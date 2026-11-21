@@ -176,8 +176,7 @@ def find_amounts(text: str) -> tuple[int, ...]:
     the difference between one answer and a sentence mentioning two figures.
     A date is not money, so whatever `find_date` would take is passed over.
     """
-    for (start, end), _ in _dates_written(text):
-        text = text[:start] + " " * (end - start) + text[end:]
+    text = without_dates(text)
     found: list[int] = []
     for digits, suffix in _MONEY_IN_PROSE.findall(text):
         has_unit = bool(suffix)
@@ -254,6 +253,13 @@ def find_date(text: str, sent_on: date) -> date | None:
     if day is None or not (sent_on - HAND_DATE_REACH <= day <= sent_on):
         return None
     return day
+
+
+def without_dates(text: str) -> str:
+    """The text with every date blanked out, the same length, so its numbers are not counted."""
+    for (start, end), _ in _dates_written(text):
+        text = text[:start] + " " * (end - start) + text[end:]
+    return text
 
 
 def _dates_written(text: str) -> list[_Written]:
