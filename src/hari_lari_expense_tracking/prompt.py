@@ -14,6 +14,7 @@ names both parties, so the payee is easy to confuse with the sender.
 from collections.abc import Sequence
 from datetime import date
 
+from .brief import Brief, Item, Role, SpeechAct
 from .categories import ALLOWED_CATEGORY_3, ALLOWED_PAIRS, Category1
 from .matching import latest_message
 from .schema import ExpenseRecord
@@ -169,6 +170,73 @@ def neighbour_context(neighbours: Sequence[ExpenseRecord]) -> str:
     )
 
 
+def _expected_item(position: int, item: Item) -> str:
+    figure = "the rest of the total" if item.the_rest else f"{item.amount_idr:,} IDR"
+    parts = [f"{position}. {figure}"]
+    if item.count > 1:
+        parts.append(f"the total of {item.count} bills")
+    if item.vendor_hint:
+        parts.append(f"shop or payee: {item.vendor_hint}")
+    if item.category_hint:
+        parts.append(f"for: {item.category_hint}")
+    parts.append(f"described as a {item.role.value}")
+    return "   " + ", ".join(parts)
+
+
+def expected_documents(brief: Brief) -> str:
+    """What the sender said this photo holds, to be shown after the photo.
+
+    Built from the Brief, whose figures and date were checked against what the
+    sender actually wrote, rather than from the raw caption the classifier is
+    already sent. It says what to look for and nothing more: whether the photo
+    agrees is for reconcile to judge, so the model is told to return what it
+    sees and to name any difference in `caption_note`, not to bend the reading
+    to fit.
+
+    Only for a message that describes its own photo. An answer's figures belong
+    to the receipt it answers, so they are not claims about this one. Empty
+    when the sender stated nothing checkable, which keeps the request
+    identical to one sent without it.
+    """
+    if brief.speech_act is not SpeechAct.NEW_DOCUMENTS:
+        return ""
+    stated_a_date = brief.stated_date is not None
+    if brief.declared_count is None and not brief.items and not stated_a_date:
+        return ""
+
+    lines = ["What the sender said this photo holds, read from their words:"]
+    if brief.declared_count is not None:
+        lines.append(f"- Number of documents: {brief.declared_count}.")
+    if brief.items:
+        lines.append("- Figures they stated, in the order written:")
+        lines += [_expected_item(n, item) for n, item in enumerate(brief.items, start=1)]
+    if stated_a_date:
+        lines.append(f"- Date: {brief.stated_date}.")
+
+    lines.append("")
+    if brief.declared_count is not None and brief.declared_count > 1:
+        lines.append(
+            f"If this is a photo of bills, `documents` has {brief.declared_count} entries, "
+            "one per bill, in the order they are written above. Return the documents you "
+            "can see; if you can see a different number, return that number and say so in "
+            "`note`."
+        )
+    else:
+        lines.append("`documents` has one entry per separate document you can see.")
+    if any(item.role is Role.TRANSFER for item in brief.items):
+        lines.append(
+            "A figure described as a transfer is the money sent, which a transfer "
+            "receipt prints itself."
+        )
+    lines.append(
+        "Figures described as bills belong to bills. On a transfer receipt they are the "
+        "bills it repays, never extra documents: a transfer is one document. Where what "
+        "you read differs from what they said, use their figure and say what differs in "
+        "`caption_note`."
+    )
+    return "\n".join(lines)
+
+
 def build_instructions(today: date | None = None) -> str:
     """The system instructions. Stable text, so OpenAI's prompt cache applies."""
     today = today or date.today()
@@ -251,13 +319,13 @@ account balance after the transfer.
 
 **One photo of several separate bills is several bills, never one sum.** Each bill is paid
 and categorised on its own, and the transfer that repays them is matched to them one by
-one, so a single added-up row cannot be matched to anything. Put the first bill in
-`expense` and every other bill in `more_expenses`, in the order shown, each with its own
+one, so a single added-up row cannot be matched to anything. `documents` is always a list,
+with one entry per bill in the order shown, each with its own
 vendor as `recipient`, its own total as `amount`, its own date (null if it is not legible,
 never the date of another bill), and its own category and description. Never add the
 bills together and never merge two vendors into one. Count the bills before you answer,
 and say in `note` how many you counted and what each came to. A single bill with many
-items is one bill and `more_expenses` stays empty. This applies to:
+items is one bill, a list of one. A transfer receipt is a list of one. This applies to:
 
 - A marketplace order page. One screenshot often lists several shops, each under its own
   shop name with its own "Total Pesanan", which is the figure to use as `amount`, and the
@@ -361,7 +429,8 @@ never guess the detail from the shop's name alone.
 it is really two expenses that happened to be paid at once: a single transfer covering a
 kitchen worker's and a builder's wages, or a shop receipt with kitchen supplies and
 cement on it. Set it true and still fill in everything else, categorising the larger part
-and saying in `description` what the parts are. The cafe will be asked how to divide it.
+and saying in `description` what the parts are. The flag does not hold the document back:
+it is recorded, and the books decide whether a division is worth proposing.
 
 This is not about a document with many items on it. A grocery bill with thirty lines is
 one expense under one category. What matters is whether the money belongs under two
@@ -373,8 +442,8 @@ and leave the construction budget understated.
 `description` says what was bought, in a few words of English, for someone scanning a
 spreadsheet: "cement and sand", "barista wages for October", "two bar stools". It must
 not repeat a category name, an amount or a date. When `covers_several` is true, name the
-parts, so the question asked about it can be understood: "wages for a kitchen worker and
-a builder".
+parts, so that anyone reading the row can see what was combined: "wages for a kitchen
+worker and a builder".
 
 ## Confidence and note
 
@@ -411,8 +480,8 @@ read off the photo**. This covers:
   looks like something else. "k" is thousands of rupiah, so 286k is 286000 and 59.2k is
   59200.
 - **Count.** A caption that says how many bills the photo holds ("four bills") is how many
-  documents to return: the first in `expense` and the rest in `more_expenses`. Do not
-  merge two of them, and do not drop one you cannot see clearly.
+  entries `documents` has, one per bill. Do not merge two of them, and do not drop one you
+  cannot see clearly.
 - **Date.** A caption that states a date ("15 November 2026") is the `document_date` of every
   bill in the photo that does not carry a different date of its own.
 

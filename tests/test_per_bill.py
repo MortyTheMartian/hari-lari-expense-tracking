@@ -48,7 +48,7 @@ def four_bills(amounts=(286_000, 30_000, 56_000, 59_200), **overrides) -> Classi
         confidence=0.9,
     )
     return ClassificationResult(
-        base.classification.model_copy(update={"more_expenses": rest} | overrides), base.usage
+        base.classification.model_copy(update={"documents": [first, *rest]} | overrides), base.usage
     )
 
 
@@ -58,7 +58,7 @@ class Photos:
         self.captions: list[str] = []
         self.current = 0
 
-    async def __call__(self, image, caption, neighbours=""):
+    async def __call__(self, image, caption, neighbours="", expected=""):
         self.captions.append(caption)
         return self.readings[self.current]
 
@@ -138,7 +138,7 @@ def with_caption_note(result: ClassificationResult, index: int, note: str) -> Cl
     documents[index] = documents[index].model_copy(update={"caption_note": note})
     first, *rest = documents
     return ClassificationResult(
-        verdict.model_copy(update={"expense": first, "more_expenses": rest}), result.usage
+        verdict.model_copy(update={"documents": [first, *rest]}), result.usage
     )
 
 

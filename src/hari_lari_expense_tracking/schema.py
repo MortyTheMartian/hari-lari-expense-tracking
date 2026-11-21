@@ -367,9 +367,19 @@ class Classification(BaseModel):
     document_type: DocumentType
     confidence: float = Field(description="How certain the verdict is, from 0.0 to 1.0.")
     note: str = Field(description="One short sentence explaining the verdict.")
-    expense: ExtractedExpense | None = Field(
-        description="The extracted fields when kind is 'expense', otherwise null."
+    documents: list[ExtractedExpense] = Field(
+        description=(
+            "Every document the photo holds, one entry each, in the order shown. A single "
+            "bill or a transfer receipt is a list of one. Several separate bills in one "
+            "photo (seller orders on a marketplace page, rows of a reimbursement recap, "
+            "paper bills side by side) are one entry per bill, each with its own seller or "
+            "vendor as recipient, its own total (its own 'Total Pesanan' on a marketplace "
+            "page), its own date where it has one, and its own category. Empty only when "
+            "`kind` is not 'expense'. A receipt with many items and an order page with one "
+            "seller are one document."
+        ),
     )
+
     covers_several: bool = Field(
         default=False,
         description=(
@@ -377,20 +387,8 @@ class Classification(BaseModel):
             "filing it under a single category would attribute the cost wrongly: wages for "
             "a kitchen worker and a builder paid together, or a shop receipt with both "
             "kitchen supplies and building materials on it. False for anything that belongs "
-            "under one category, however many items it lists."
-        ),
-    )
-
-    more_expenses: list[ExtractedExpense] = Field(
-        default_factory=list,
-        description=(
-            "Only when one photo holds several separate bills: seller orders on a marketplace "
-            "page (Shopee, Tokopedia, Lazada and similar), rows of a reimbursement recap "
-            "spreadsheet, or paper bills laid side by side. `expense` is the first bill and "
-            "each further one goes here, every one with its own seller or vendor as "
-            "recipient, its own total (its own 'Total Pesanan' on a marketplace page), its "
-            "own date where it has one, and its own category. Empty for everything else, "
-            "including a receipt with many items and an order page with one seller."
+            "under one category, however many items it lists. Information for whoever "
+            "reconciles the reading; it does not stop the document being filed."
         ),
     )
 
@@ -410,23 +408,47 @@ class Classification(BaseModel):
     def _clamp(cls, value: float) -> float:
         return min(1.0, max(0.0, value))
 
+    @model_validator(mode="before")
+    @classmethod
+    def _read_the_old_shape(cls, data: object) -> object:
+        """Accept a reading written when it was `expense` plus `more_expenses`.
+
+        Readings are kept in the message log and in recorded cases, and code
+        builds them by keyword, so the first-and-the-rest form still has to
+        load. It is folded into the one list, which is all anything reads.
+        """
+        if not isinstance(data, dict) or "documents" in data:
+            return data
+        if "expense" not in data and "more_expenses" not in data:
+            return data
+        data = dict(data)
+        first = data.pop("expense", None)
+        rest = data.pop("more_expenses", None) or []
+        data["documents"] = [*([first] if first is not None else []), *rest]
+        return data
+
     @model_validator(mode="after")
-    def _expense_present_when_claimed(self) -> "Classification":
-        if self.kind is MessageKind.EXPENSE and self.expense is None:
-            raise ValueError("kind is 'expense' but no expense was extracted")
-        if self.more_expenses:
+    def _documents_present_when_claimed(self) -> "Classification":
+        if self.kind is MessageKind.EXPENSE and not self.documents:
+            raise ValueError("kind is 'expense' but no document was extracted")
+        if len(self.documents) > 1 and self.document_type is not DocumentType.BILL:
             # Several documents are several bills. Giving one transfer receipt's
             # reference to several rows would make each look like a duplicate
             # of the others, so only a bill may be read this way.
-            if self.expense is None:
-                raise ValueError("more_expenses given without a first expense")
-            if self.document_type is not DocumentType.BILL:
-                raise ValueError("only a bill can list several expenses")
+            raise ValueError("only a bill can list several documents")
         return self
 
     @property
     def expenses(self) -> list[ExtractedExpense]:
-        """Every expense read off the photo: one, or one per separate bill."""
-        if self.expense is None:
-            return []
-        return [self.expense, *self.more_expenses]
+        """Every document read off the photo: one, or one per separate bill."""
+        return list(self.documents)
+
+    @property
+    def expense(self) -> ExtractedExpense | None:
+        """The first document, which is the only one for anything but a pile of bills."""
+        return self.documents[0] if self.documents else None
+
+    @property
+    def more_expenses(self) -> list[ExtractedExpense]:
+        """The documents after the first."""
+        return self.documents[1:]

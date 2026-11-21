@@ -58,7 +58,7 @@ async def test_the_verdict_and_its_cost_are_written_to_the_log(telegram, setting
     assert row["input_tokens"] == 1700
     assert row["reasoning_tokens"] == 200
     assert row["cost_usd"] > 0
-    assert row["classification"]["expense"]["amount"] == 102_500.0
+    assert row["classification"]["documents"][0]["amount"] == 102_500.0
 
 
 async def test_a_photo_that_is_not_an_expense_is_recorded_and_dropped(telegram, settings):

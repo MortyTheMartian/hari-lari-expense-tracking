@@ -50,8 +50,10 @@ def unreadable_bill():
 
 
 def a_payment_covering_two_kinds():
+    """Held for a person on its confidence: the flag on its own no longer asks."""
     return make_result(
         covers_several=True,
+        confidence=0.5,
         expense=make_expense(
             amount=1_000_000.0, recipient="Bali Buda", description="SIM card and groceries"
         ),

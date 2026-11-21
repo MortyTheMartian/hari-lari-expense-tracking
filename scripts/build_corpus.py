@@ -93,6 +93,18 @@ KNOWN_FAILING: dict[str, str] = {
     ),
 }
 
+# Messages whose frozen outcome depends on a question the bot no longer asks.
+# One transfer of 7,000,000 for two kinds of wages used to be held on the
+# classifier's `covers_several` flag and divided on the answer. Stage B stopped
+# asking on that flag, and the proposal to divide comes back in reconcile
+# (uC1/uC2), so they are replayed as a case of their own: announced as failing
+# here, instead of hiding the other 70 messages' rows behind the same flag.
+AWAITING_SPLIT_PROPOSAL = {84, 90, 91}
+SPLIT_PROPOSAL_NOTE = (
+    "uC2-replace-gates: a payment covering two kinds of expense is no longer asked about "
+    "on the classifier's flag; reconcile will propose the division the sheet holds"
+)
+
 # Messages the bot handled with a bug that has since been fixed.
 ARTIFACTS = re.compile(r"could not re-read")
 
@@ -401,6 +413,20 @@ def build_frozen(
             ),
         )
         written.append(name)
+    held = sorted(set(small) & AWAITING_SPLIT_PROPOSAL)
+    if held:
+        small = [mid for mid in small if mid not in AWAITING_SPLIT_PROPOSAL]
+        name = f"{prefix}-awaiting-split"
+        case = case_for(
+            conversation,
+            rows,
+            held,
+            name,
+            f"{label}: the 7,000,000 wage transfer, messages {min(held)} to {max(held)}",
+        )
+        case["known_failing"] = SPLIT_PROPOSAL_NOTE
+        write(out, case)
+        written.append(name)
     if small:
         name = f"{prefix}-small"
         description = (
@@ -484,9 +510,8 @@ def new_readings_for_335_337(case: dict) -> None:
         "document_type": "bill",
         "confidence": 0.9,
         "note": "Four bills: 286,000, 30,000, 56,000 and 59,200, as the caption says.",
-        "expense": first,
+        "documents": [first, *rest],
         "covers_several": False,
-        "more_expenses": rest,
         "amount_in_doubt": False,
     }
     transfer_row = case["messages"][1]["photo"]["readings"][0]["expense"] | {
@@ -497,9 +522,8 @@ def new_readings_for_335_337(case: dict) -> None:
         "document_type": "transfer_receipt",
         "confidence": 0.9,
         "note": "A transfer of 430,800 to DNID.",
-        "expense": transfer_row,
+        "documents": [transfer_row],
         "covers_several": False,
-        "more_expenses": [],
         "amount_in_doubt": False,
     }
     case["messages"][0]["photo"]["readings"] = [bills]

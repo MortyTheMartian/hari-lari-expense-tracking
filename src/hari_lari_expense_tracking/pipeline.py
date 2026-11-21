@@ -35,7 +35,7 @@ from .matching import (
 )
 from .outcome import Classifier, Outcome, evidence_held, message_from, stored_verdict
 from .pricing import Usage
-from .prompt import neighbour_context
+from .prompt import expected_documents, neighbour_context
 from .recipients import RecipientBook
 from .replies import find_date
 from .reporting import Reporting
@@ -183,10 +183,25 @@ class ExpensePipeline(Intake, Listening, Reporting, Answers, Splitting, Document
             neighbours = neighbour_context(
                 recent_neighbours(await self._expenses.load_expenses(), message.message_id)
             )
-        if neighbours:
-            result = await self._classify(image, message.body, neighbours)
-        else:
-            result = await self._classify(image, message.body)
+        # What the sender said to expect, from the Brief and not the raw
+        # caption, so that a count or a figure the parsers could not find in
+        # the words never reaches the model as a claim.
+        expected = expected_documents(heard.brief) if heard is not None else ""
+        if expected:
+            trace.note(
+                "expected",
+                "told the classifier what to look for",
+                count=heard.brief.declared_count,
+                figures=[item.amount_idr for item in heard.brief.items],
+            )
+        # Each hint is passed only when there is something to say, so a bare
+        # photo reaches the classifier exactly as it always did.
+        hints = {
+            name: text
+            for name, text in (("neighbours", neighbours), ("expected", expected))
+            if text
+        }
+        result = await self._classify(image, message.body, **hints)
         # Reading the caption is part of what this photo cost.
         result = ClassificationResult(result.classification, result.usage.plus(reading_cost))
         outcome = await self._act_on(message, result, photo_path)
@@ -390,37 +405,18 @@ class ExpensePipeline(Intake, Listening, Reporting, Answers, Splitting, Document
                 message_url=url,
             )
 
-        # One payment covering two kinds of expense cannot be filed honestly
-        # under either, so it is asked about rather than attributed wrongly: a
-        # builder's wages under Operations leave the construction budget
-        # understated, and nobody goes looking for a row nobody doubted.
-        #
-        # Asked after the duplicate check and not before it. Asked first, a
-        # transfer already in the books was asked about again, and dividing it
-        # a second time would have added the whole 7,000,000 twice over. A
-        # payment that is sent twice is likeliest to be one that was asked
-        # about, since being asked about is what makes someone send it again.
-        #
-        # And only when the payment would become a new row. One that settles
-        # or completes rows already in the books takes its categories from them,
-        # so what the caption mentions is beside the point, and the flag is the
-        # classifier's to get wrong: a bulk reimbursement worded "equipment and
-        # ingredients" was held as a question while five bills it paid waited.
-        if (
-            result.classification.covers_several
-            and not confirmed
-            and not answered
-            and match.kind is MatchKind.NEW
-        ):
-            trace.note("gate:covers_several", "ask")
-            if not may_ask:
-                return self._left_waiting("one payment covers more than one kind of expense")
-            return await self._ask_human(
-                message,
-                result,
-                photo_path,
-                f"this one payment covers more than one kind of expense: {incoming.description}",
-                message_url=url,
+        # One payment covering two kinds of expense used to be asked about here.
+        # The classifier's flag was too often wrong to stop a filing on: a bulk
+        # reimbursement worded "equipment and ingredients" was held while five
+        # bills it paid waited. It is recorded for reconcile, which will propose
+        # a split from the books rather than from a guess about the photo.
+        if result.classification.covers_several:
+            trace.note(
+                "covers_several",
+                "noted, not asked",
+                match=match.kind.value,
+                confirmed=confirmed,
+                answered=answered,
             )
 
         if (

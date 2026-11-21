@@ -107,7 +107,7 @@ def _classification(**overrides):
 
 
 def test_claiming_an_expense_without_extracting_one_is_rejected():
-    with pytest.raises(ValidationError, match="no expense was extracted"):
+    with pytest.raises(ValidationError, match="no document was extracted"):
         _classification(expense=None)
 
 

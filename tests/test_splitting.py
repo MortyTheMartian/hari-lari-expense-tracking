@@ -152,8 +152,12 @@ def rows(settings) -> list[dict]:
     return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
 
 
-def a_combined_wage_transfer():
-    """The real one: 7,000,000 to a masked bank beneficiary, two workers."""
+def a_combined_wage_transfer(confidence: float = 0.5):
+    """The real one: 7,000,000 to a masked bank beneficiary, two workers.
+
+    Held for a person by its confidence, which is what opens the question these
+    tests answer. The flag alone no longer asks: see the first pipeline test.
+    """
     return make_result(
         document_type=DocumentType.TRANSFER_RECEIPT,
         expense=make_expense(
@@ -165,7 +169,7 @@ def a_combined_wage_transfer():
             description="wages for a kitchen worker and a construction worker",
         ),
         covers_several=True,
-        confidence=0.98,
+        confidence=confidence,
     )
 
 
@@ -182,7 +186,7 @@ def reads_the_share(classifier_by_share):
         def __init__(self) -> None:
             self.calls: list[tuple[bytes | None, str]] = []
 
-        async def __call__(self, image, caption, neighbours=""):
+        async def __call__(self, image, caption, neighbours="", expected=""):
             self.calls.append((image, caption))
             for marker, result in classifier_by_share.items():
                 if f"IDR, for {marker}." in caption:
@@ -220,16 +224,34 @@ def build(telegram, settings, stores, classifier, understander=None) -> ExpenseP
     )
 
 
-async def test_a_payment_covering_two_kinds_of_expense_is_asked_about(telegram, settings, stores):
-    """Filing it whole is what put a builder's wages under Operations."""
+async def test_the_flag_alone_no_longer_holds_a_payment_back(telegram, settings, stores):
+    """Asking on the classifier's flag held a bulk reimbursement while its bills waited.
+
+    The division is proposed by reconcile instead (uC1/uC2), from the books and
+    not from the model's impression of one photo. Until then a confident
+    reading is filed as read, and the flag is only recorded.
+    """
+    pipeline = build(
+        telegram, settings, stores, FakeClassifier(a_combined_wage_transfer(confidence=0.98))
+    )
+
+    outcome = await send(pipeline, message_id=1, with_photo=True)
+
+    assert outcome.action is Action.CREATED_EXPENSE
+    assert telegram.texts_to(GROUP_CHAT_ID) == []
+    assert [row["amount_k_idr"] for row in rows(settings)] == [7_000]
+
+
+async def test_a_doubtful_payment_covering_two_kinds_still_says_how_to_divide(
+    telegram, settings, stores
+):
     pipeline = build(telegram, settings, stores, FakeClassifier(a_combined_wage_transfer()))
 
     outcome = await send(pipeline, message_id=1, with_photo=True)
 
-    assert outcome.action is Action.ASKED_HUMAN, "not filed under one category"
+    assert outcome.action is Action.ASKED_HUMAN
     assert rows(settings) == []
     [asked] = telegram.texts_to(GROUP_CHAT_ID)
-    assert "covers more than one kind of expense" in asked
     assert "the rest for" in asked, "and says how to answer without demanding a form"
 
 
@@ -361,7 +383,7 @@ async def test_the_same_payment_sent_twice_is_recognised_not_asked_about_again(
     await send(pipeline, message_id=2, text="4jt kitchen, rest builder")
     assert len(rows(settings)) == 2
 
-    pipeline._classify = FakeClassifier(a_combined_wage_transfer())
+    pipeline._classify = FakeClassifier(a_combined_wage_transfer(confidence=0.98))
     outcome = await send(pipeline, message_id=3, with_photo=True)
 
     assert outcome.action is Action.DUPLICATE_EXPENSE

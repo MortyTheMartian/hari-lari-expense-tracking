@@ -27,8 +27,9 @@ BILLS = [
 CAPTION = "Bulk Reim kitchen equipments and ingredients, last 5 expenses sent"
 
 
-def the_transfer():
+def the_transfer(confidence: float = 0.95):
     return make_result(
+        confidence=confidence,
         document_type=DocumentType.TRANSFER_RECEIPT,
         expense=make_expense(
             amount=979_712.0,
@@ -67,16 +68,20 @@ async def test_the_transfer_settles_the_five_bills_despite_covers_several(
     assert all(row["transfer_txn_id"] == "TRX-BULK-194" for row in filed)
 
 
-async def test_a_payment_that_would_be_new_still_asks_about_covers_several(
+async def test_a_payment_that_would_be_new_is_filed_and_the_flag_only_recorded(
     telegram, settings, stores
 ):
-    """The protection for the real split stays: nothing here for it to settle."""
+    """Nothing here for it to settle, and the flag no longer holds it back.
+
+    The division of a payment like this is proposed by reconcile (uC1/uC2).
+    """
     pipeline = build(telegram, settings, stores, FakeClassifier(the_transfer()))
 
     outcome = await send(pipeline, message_id=194, with_photo=True, caption=CAPTION)
 
-    assert outcome.action is Action.ASKED_HUMAN
-    assert rows(settings) == []
+    assert outcome.action is Action.CREATED_EXPENSE
+    assert telegram.texts_to(GROUP_CHAT_ID) == []
+    assert len(rows(settings)) == 1
 
 
 async def test_listing_the_bill_amounts_in_answer_settles_rather_than_splits(
@@ -87,7 +92,7 @@ async def test_listing_the_bill_amounts_in_answer_settles_rather_than_splits(
         telegram,
         settings,
         stores,
-        FakeClassifier(the_transfer()),
+        FakeClassifier(the_transfer(confidence=0.5)),
         splits_into(*(part(amount_k * 1000, vendor) for vendor, amount_k in BILLS)),
     )
     await send(pipeline, message_id=194, with_photo=True, caption=CAPTION)
@@ -114,11 +119,11 @@ async def test_a_genuine_split_is_still_divided_not_settled(telegram, settings, 
         telegram,
         settings,
         stores,
-        FakeClassifier(the_transfer()),
+        FakeClassifier(the_transfer(confidence=0.5)),
         splits_into(part(900_000, "equipment"), part(79_712, "ingredients")),
     )
     await send(pipeline, message_id=194, with_photo=True, caption=CAPTION)
-    pipeline._classify = FakeClassifier(the_transfer())
+    pipeline._classify = FakeClassifier(the_transfer(confidence=0.5))
 
     outcome = await send(
         pipeline,

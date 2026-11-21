@@ -50,7 +50,7 @@ def _with_amount(verdict: Classification, amount_idr: int | None, said: str) -> 
         expense = expense.model_copy(update={"amount": float(amount_idr), "currency": Currency.IDR})
     return verdict.model_copy(
         update={
-            "expense": expense,
+            "documents": [expense, *verdict.more_expenses] if expense else verdict.documents,
             "kind": MessageKind.EXPENSE,
             "confidence": 1.0,
             "note": f"{verdict.note} Corrected in the group: {said}.",

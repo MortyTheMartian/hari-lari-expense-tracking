@@ -260,7 +260,7 @@ class RecordedClassifier:
         self.missed: list[str] = []
 
     async def __call__(
-        self, image: bytes | None, caption: str, neighbours: str = ""
+        self, image: bytes | None, caption: str, neighbours: str = "", expected: str = ""
     ) -> ClassificationResult:
         key = (image or b"").decode(errors="replace").removeprefix("replay:")
         queue = self._readings.get(key)

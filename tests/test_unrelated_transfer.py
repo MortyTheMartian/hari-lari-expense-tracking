@@ -81,7 +81,7 @@ def desk(telegram, settings, expenses):
     found = readings()
     current = {"id": 0}
 
-    async def classify(image, caption, neighbours=""):
+    async def classify(image, caption, neighbours="", expected=""):
         return found[current["id"]]
 
     pipeline = ExpensePipeline(

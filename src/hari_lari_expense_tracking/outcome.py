@@ -69,10 +69,10 @@ def evidence_held(expense: ExpenseRecord) -> str:
 
 
 class Classifier(Protocol):
-    """Reads one photo. `neighbours` is only passed when there is something to say."""
+    """Reads one photo. `neighbours` and `expected` are passed only when they say something."""
 
     def __call__(
-        self, image: bytes | None, caption: str, neighbours: str = ""
+        self, image: bytes | None, caption: str, neighbours: str = "", expected: str = ""
     ) -> Awaitable[ClassificationResult]: ...
 
 

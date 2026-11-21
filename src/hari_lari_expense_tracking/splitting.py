@@ -128,12 +128,14 @@ class Splitting:
                 update={
                     "covers_several": False,
                     "confidence": max(verdict.confidence, 0.9),
-                    "expense": verdict.expense.model_copy(
-                        update={
-                            "amount": float(share.amount_idr),
-                            "currency": Currency.IDR,
-                        }
-                    ),
+                    "documents": [
+                        verdict.expense.model_copy(
+                            update={
+                                "amount": float(share.amount_idr),
+                                "currency": Currency.IDR,
+                            }
+                        )
+                    ],
                 }
             ),
             result.usage,

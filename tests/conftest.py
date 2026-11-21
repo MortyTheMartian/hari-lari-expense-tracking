@@ -110,12 +110,14 @@ class FakeClassifier:
         self.calls: list[tuple[bytes | None, str]] = []
         # Kept apart from `calls` so the caption can be asserted as the sender wrote it.
         self.neighbours: list[str] = []
+        self.expected: list[str] = []
 
     async def __call__(
-        self, image: bytes | None, caption: str, neighbours: str = ""
+        self, image: bytes | None, caption: str, neighbours: str = "", expected: str = ""
     ) -> ClassificationResult:
         self.calls.append((image, caption))
         self.neighbours.append(neighbours)
+        self.expected.append(expected)
         return self.result
 
 

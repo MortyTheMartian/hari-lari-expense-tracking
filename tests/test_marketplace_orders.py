@@ -53,7 +53,7 @@ def screenshot(orders, **overrides) -> ClassificationResult:
         note="Shopee orders being packed, paid",
     )
     return ClassificationResult(
-        base.classification.model_copy(update={"more_expenses": rest} | overrides), base.usage
+        base.classification.model_copy(update={"documents": [first, *rest]} | overrides), base.usage
     )
 
 
@@ -81,7 +81,7 @@ class ByMessage:
     def next(self, message_id: int) -> None:
         self._current = message_id
 
-    async def __call__(self, image, caption, neighbours=""):
+    async def __call__(self, image, caption, neighbours="", expected=""):
         return self.readings[self._current]
 
 
@@ -242,7 +242,7 @@ def test_an_ordinary_photo_reads_as_a_single_expense():
 def test_the_prompt_says_a_packed_marketplace_order_is_a_bill():
     text = build_instructions(TODAY)
     assert "Sedang Dikemas" in text and "Total Pesanan" in text
-    assert "more_expenses" in text
+    assert "`documents`" in text
 
 
 def test_the_prompt_says_a_reimbursement_recap_is_several_bills():

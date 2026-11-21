@@ -85,7 +85,7 @@ class OpenAIClassifier:
         self._max_output_tokens = max_output_tokens
 
     async def __call__(
-        self, image: bytes | None, caption: str, neighbours: str = ""
+        self, image: bytes | None, caption: str, neighbours: str = "", expected: str = ""
     ) -> ClassificationResult:
         """Always returns a verdict. A photo it cannot read is inconclusive.
 
@@ -97,12 +97,14 @@ class OpenAIClassifier:
         the message entirely, because a webhook that fails is never redelivered.
         """
         try:
-            return await self._attempt(image, caption, self._max_output_tokens, neighbours)
+            return await self._attempt(
+                image, caption, self._max_output_tokens, neighbours, expected
+            )
         except (ValidationError, RefusedError) as first:
             log.warning("unusable answer, retrying with a larger budget: %s", first)
 
         try:
-            return await self._attempt(image, caption, self._retry_budget(), neighbours)
+            return await self._attempt(image, caption, self._retry_budget(), neighbours, expected)
         except (ValidationError, RefusedError) as second:
             log.error("%s could not read this photo: %s", self._model, second)
             return self._inconclusive(second)
@@ -117,7 +119,12 @@ class OpenAIClassifier:
         return min(self._max_output_tokens * 2, RETRY_CEILING)
 
     async def _attempt(
-        self, image: bytes | None, caption: str, max_output_tokens: int, neighbours: str = ""
+        self,
+        image: bytes | None,
+        caption: str,
+        max_output_tokens: int,
+        neighbours: str = "",
+        expected: str = "",
     ) -> ClassificationResult:
         content: list[dict[str, object]] = [
             {"type": "input_text", "text": self._user_text(caption)}
@@ -148,6 +155,11 @@ class OpenAIClassifier:
             # because the model arrived at the page already looking for a
             # twin; behind it, the page is read first and on its own terms.
             content.append({"type": "input_text", "text": neighbours})
+
+        if expected:
+            # Last, and for the same reason as the neighbours: the page is read
+            # first and on its own terms, and only then held against the claim.
+            content.append({"type": "input_text", "text": expected})
 
         response = await self._client.responses.parse(
             model=self._model,
