@@ -227,9 +227,9 @@ def build(telegram, settings, stores, classifier, understander=None) -> ExpenseP
 async def test_the_flag_alone_no_longer_holds_a_payment_back(telegram, settings, stores):
     """Asking on the classifier's flag held a bulk reimbursement while its bills waited.
 
-    The division is proposed by reconcile instead (uC1/uC2), from the books and
-    not from the model's impression of one photo. Until then a confident
-    reading is filed as read, and the flag is only recorded.
+    Reconcile divides it when the caption gives the shares (see
+    `test_reconcile.py`). With no caption a confident reading is filed whole,
+    and its row says it may need dividing.
     """
     pipeline = build(
         telegram, settings, stores, FakeClassifier(a_combined_wage_transfer(confidence=0.98))
@@ -304,7 +304,7 @@ async def test_a_division_files_one_row_for_each_share(telegram, settings, store
 async def test_a_division_after_a_cold_start_fetches_the_photo_again(telegram, settings, stores):
     """Cloud Run starts with an empty disk, and a split used to be refused there.
 
-    The photo is fetched by the file_id the log kept, once for each share.
+    The photo is fetched by the file_id the log kept, once for all the shares.
     """
     share = make_result(
         document_type=DocumentType.TRANSFER_RECEIPT,
@@ -328,7 +328,7 @@ async def test_a_division_after_a_cold_start_fetches_the_photo_again(telegram, s
 
     assert outcome.action is Action.CREATED_EXPENSE, "not refused for want of a file"
     assert len(rows(settings)) == 2
-    assert telegram.downloaded == ["large", "large"], "fetched from Telegram, once per share"
+    assert telegram.downloaded == ["large"], "fetched from Telegram, once for both shares"
     assert all(image == telegram.photo_bytes for image, _ in reading.calls)
 
 

@@ -73,7 +73,8 @@ async def test_a_payment_that_would_be_new_is_filed_and_the_flag_only_recorded(
 ):
     """Nothing here for it to settle, and the flag no longer holds it back.
 
-    The division of a payment like this is proposed by reconcile (uC1/uC2).
+    Reconcile divides a payment like this only as its caption divides it, and
+    this caption gives no shares.
     """
     pipeline = build(telegram, settings, stores, FakeClassifier(the_transfer()))
 

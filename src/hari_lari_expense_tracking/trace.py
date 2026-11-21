@@ -13,9 +13,10 @@ single call and no new parameter. Outside a trace, `note` does nothing, which
 keeps the functions that use it callable from tests and tools on their own.
 
 `brief` holds what the sender claimed (see `brief.py`), or null for a message
-with no words. `reconcile` and `plan` are reserved for the stages that will
-produce them. They are written as null until then, so the shape of a trace
-never changes under whoever is reading old rows.
+with no words. `reconcile` holds how those claims compared with the photo (see
+`reconcile.py`), or null when no photo was read. `plan` is reserved for the
+stage that will produce it and is written as null until then, so the shape of
+a trace never changes under whoever is reading old rows.
 """
 
 import json
@@ -135,3 +136,10 @@ def brief(reading: dict[str, Any]) -> None:
     trace = _current.get()
     if trace is not None:
         trace.brief = _tidy(reading)
+
+
+def reconciled(result: dict[str, Any]) -> None:
+    """How the claims and the photo compared, and what was taken from each."""
+    trace = _current.get()
+    if trace is not None:
+        trace.reconcile = _tidy(result)

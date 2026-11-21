@@ -17,9 +17,11 @@ How a case is made:
 - The log does not keep what the interpreter made of a typed answer, only what
   it cost, so those are written out below in `UNDERSTOOD`, each read by hand
   from the sentence and from what the bot did next, and recorded as the Brief
-  the understander would give. Captions get no Brief: the photo is read
-  regardless, and `expense-bot replay --live-briefs` is how the real readings
-  of the words are tried against these cases.
+  the understander would give. Only the captions a case turns on get a Brief,
+  read the same way and written out in `CAPTIONED`; the rest claim nothing, so
+  the reading's own doubts decide as they did when the backfill ran.
+  `expense-bot replay --live-briefs` is how the real readings of the words are
+  tried against these cases.
 - The expected rows are the rows in the staging sheet that point at one of the
   case's messages. The backfill was reviewed (t17) and frozen (t18) before
   promotion, so those rows are the accepted answer.
@@ -78,6 +80,66 @@ UNDERSTOOD: dict[int, tuple[str, int | None, list[dict] | None]] = {
     343: ("agrees", None, None),
 }
 
+# What the understander makes of a caption, for the captions a case turns on.
+# Read by hand from the words, as `UNDERSTOOD` is for answers. Every other
+# caption is replayed claiming nothing, which leaves the reading's own doubts
+# to decide, as they did when the backfill ran.
+WAGES = [
+    ("kitchen worker", 3_500_000),
+    ("construction worker", 3_500_000),
+]
+CAPTIONED: dict[int, dict] = {
+    # One 7,000,000 transfer, divided by its caption between two kinds of wages.
+    84: {"items": [(amount, what, "bill", 1) for what, amount in WAGES]},
+    91: {"items": [(amount, what, "bill", 1) for what, amount in WAGES]},
+    335: {
+        "declared_count": 4,
+        "stated_date": "2026-11-15",
+        "items": [
+            (286_000, "building materials", "bill", 1),
+            (30_000, "building materials", "bill", 1),
+            (56_000, "building materials", "bill", 1),
+            (59_200, "laundry", "bill", 1),
+        ],
+    },
+    337: {
+        "relation": "reimburses_these",
+        "items": [
+            (59_200, "laundry", "bill", 1),
+            (372_000, "building materials", "bill", 3),
+        ],
+    },
+}
+
+
+def caption_brief(mid: int) -> dict | None:
+    said = CAPTIONED.get(mid)
+    if said is None:
+        return None
+    return {
+        "speech_act": "new_documents",
+        "refers_to": {"message_id": None, "expense_id": None, "description": None},
+        "declared_count": said.get("declared_count"),
+        "items": [
+            {
+                "amount_idr": amount,
+                "the_rest": False,
+                "count": count,
+                "vendor_hint": None,
+                "category_hint": what,
+                "role": role,
+            }
+            for amount, what, role, count in said["items"]
+        ],
+        "stated_date": said.get("stated_date"),
+        "relation": said.get("relation", "unstated"),
+        "directives": [],
+        "intent": None,
+        "confidence": 0.95,
+        "note": "",
+    }
+
+
 # Cases whose replay differs from the frozen sheet, and why. Each is reviewed in
 # uF1-corpus-diff, which decides whether the sheet or the current code is right;
 # until then they are announced as failing so that they neither hide nor cause
@@ -93,17 +155,12 @@ KNOWN_FAILING: dict[str, str] = {
     ),
 }
 
-# Messages whose frozen outcome depends on a question the bot no longer asks.
-# One transfer of 7,000,000 for two kinds of wages used to be held on the
-# classifier's `covers_several` flag and divided on the answer. Stage B stopped
-# asking on that flag, and the proposal to divide comes back in reconcile
-# (uC1/uC2), so they are replayed as a case of their own: announced as failing
-# here, instead of hiding the other 70 messages' rows behind the same flag.
-AWAITING_SPLIT_PROPOSAL = {84, 90, 91}
-SPLIT_PROPOSAL_NOTE = (
-    "uC2-replace-gates: a payment covering two kinds of expense is no longer asked about "
-    "on the classifier's flag; reconcile will propose the division the sheet holds"
-)
+# One transfer of 7,000,000 for two kinds of wages, held on the classifier's
+# `covers_several` flag when the backfill ran and divided on the answer. Its
+# caption already gave the division, so reconcile now divides it on arrival and
+# the answer finds nothing waiting. Replayed as a case of its own, because its
+# path differs from the frozen log's while its rows are the same.
+WAGE_SPLIT = {84, 90, 91}
 
 # Messages the bot handled with a bug that has since been fixed.
 ARTIFACTS = re.compile(r"could not re-read")
@@ -255,6 +312,9 @@ class Conversation:
                 or f"case-{mid}",
                 "readings": readings,
             }
+            brief = caption_brief(mid)
+            if brief is not None:
+                entry["brief"] = brief
         else:
             entry["text"] = first["body"]
             about = self.answered(mid)
@@ -413,18 +473,19 @@ def build_frozen(
             ),
         )
         written.append(name)
-    held = sorted(set(small) & AWAITING_SPLIT_PROPOSAL)
+    held = sorted(set(small) & WAGE_SPLIT)
     if held:
-        small = [mid for mid in small if mid not in AWAITING_SPLIT_PROPOSAL]
-        name = f"{prefix}-awaiting-split"
+        small = [mid for mid in small if mid not in WAGE_SPLIT]
+        name = f"{prefix}-wage-split"
         case = case_for(
             conversation,
             rows,
             held,
             name,
-            f"{label}: the 7,000,000 wage transfer, messages {min(held)} to {max(held)}",
+            f"{label}: the 7,000,000 wage transfer, divided as its caption says, "
+            f"messages {min(held)} to {max(held)}",
         )
-        case["known_failing"] = SPLIT_PROPOSAL_NOTE
+        case["expect"]["questions"] = 0
         write(out, case)
         written.append(name)
     if small:

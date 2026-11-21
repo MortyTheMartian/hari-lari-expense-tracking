@@ -35,7 +35,7 @@ def steps(row: dict) -> dict[str, str]:
     return {entry["step"]: entry["result"] for entry in row["trace"]["steps"]}
 
 
-async def test_a_low_confidence_photo_records_the_gate_that_stopped_it(settings, telegram):
+async def test_a_low_confidence_photo_records_the_check_that_stopped_it(settings, telegram):
     classifier = FakeClassifier(make_result(confidence=0.55))
     pipeline = build(telegram, settings, classifier)
 
@@ -43,15 +43,15 @@ async def test_a_low_confidence_photo_records_the_gate_that_stopped_it(settings,
 
     (row,) = [r for r in rows(settings) if r["action"] == "asked human"]
     assert row["trace"]["route"] == "photo"
-    assert steps(row)["gate:confidence"] == "ask"
-    gate = next(s for s in row["trace"]["steps"] if s["step"] == "gate:confidence")
-    assert gate["detail"] == {"confidence": 0.55, "threshold": 0.75}
+    assert steps(row)["reconcile"] == "conflict"
+    [finding] = row["trace"]["reconcile"]["findings"]
+    assert finding["kind"] == "unsure"
+    assert "confidence 0.55 is below 0.75" in finding["said"]
     assert row["trace"]["outcome"]["action"] == "asked human"
     # The caption is read even with no model to read it, and says so.
     assert row["trace"]["brief"]["read_by"] == "fallback"
     assert row["trace"]["brief"]["speech_act"] == "new_documents"
-    # Reserved for the stages that will fill them, so the shape is stable.
-    assert row["trace"]["reconcile"] is None
+    # Reserved for the stage that will fill it, so the shape is stable.
     assert row["trace"]["plan"] is None
 
 
@@ -72,7 +72,8 @@ async def test_a_filed_expense_records_the_match_and_the_row(settings, telegram)
     (row,) = [r for r in rows(settings) if r["action"] == "created expense"]
     recorded = steps(row)
     assert recorded["classifier"] == "expense"
-    assert recorded["gate:confidence"] == "pass"
+    assert recorded["reconcile"] == "complies"
+    assert row["trace"]["reconcile"]["standing"] == "complies"
     assert recorded["match"] == "new"
     assert recorded["file"] == "new row"
 
@@ -121,7 +122,7 @@ async def test_each_message_logs_a_one_line_summary(settings, telegram, caplog):
 
     (line,) = [r.getMessage() for r in caplog.records if "message 30" in r.getMessage()]
     assert "route=photo" in line
-    assert "gate:confidence=ask" in line
+    assert "reconcile=conflict" in line
     assert line.endswith("outcome=asked human")
 
 

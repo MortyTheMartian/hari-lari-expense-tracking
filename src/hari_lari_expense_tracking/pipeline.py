@@ -8,11 +8,12 @@ message Telegram delivers twice never reaches it either.
 
 import asyncio
 import logging
+from collections.abc import Sequence
 from datetime import date
 
 from . import trace
 from .answers import Answers
-from .brief import SpeechAct
+from .brief import Brief, Part, SpeechAct
 from .classifier import ClassificationResult
 from .config import Settings
 from .documents import Documents
@@ -37,6 +38,7 @@ from .outcome import Classifier, Outcome, evidence_held, message_from, stored_ve
 from .pricing import Usage
 from .prompt import expected_documents, neighbour_context
 from .recipients import RecipientBook
+from .reconcile import Standing, reconcile
 from .replies import find_date
 from .reporting import Reporting
 from .schema import (
@@ -204,7 +206,9 @@ class ExpensePipeline(Intake, Listening, Reporting, Answers, Splitting, Document
         result = await self._classify(image, message.body, **hints)
         # Reading the caption is part of what this photo cost.
         result = ClassificationResult(result.classification, result.usage.plus(reading_cost))
-        outcome = await self._act_on(message, result, photo_path)
+        outcome = await self._act_on(
+            message, result, photo_path, heard.brief if heard is not None else None
+        )
         if heard is not None and outcome.action in (
             Action.CREATED_EXPENSE,
             Action.ENRICHED_EXPENSE,
@@ -282,7 +286,17 @@ class ExpensePipeline(Intake, Listening, Reporting, Answers, Splitting, Document
         message: Message,
         result: ClassificationResult,
         photo_path: str | None,
+        brief: Brief | None = None,
     ) -> Outcome:
+        """A fresh reading of a photo, held against what its sender said, then filed.
+
+        Reconcile decides what used to be decided by the reading's confidence
+        and its doubt about the total: those still ask, but only where the
+        caption said nothing that vouches for the figures. What the sender
+        stated is applied before anything is filed or asked, so the reading
+        kept on the log, which an answer and a replay start from, is the one
+        with their figures in it.
+        """
         verdict = result.classification
         trace.note(
             "classifier",
@@ -308,28 +322,18 @@ class ExpensePipeline(Intake, Listening, Reporting, Answers, Splitting, Document
                 message, result, photo_path, "the classifier could not decide"
             )
 
-        threshold = self._settings.confidence_threshold
-        if verdict.confidence < threshold:
-            trace.note("gate:confidence", "ask", confidence=verdict.confidence, threshold=threshold)
+        reconciled = reconcile(brief, verdict, self._settings.confidence_threshold)
+        trace.reconciled(reconciled.for_trace())
+        trace.note(
+            "reconcile",
+            reconciled.standing.value,
+            findings=[finding.said for finding in reconciled.findings],
+        )
+        result = ClassificationResult(reconciled.classification, result.usage)
+        if reconciled.standing is Standing.CONFLICT:
             return await self._ask_human(
-                message,
-                result,
-                photo_path,
-                f"confidence {verdict.confidence:.2f} is below "
-                f"{self._settings.confidence_threshold:.2f}",
+                message, result, photo_path, reconciled.why, findings=reconciled.conflicts
             )
-
-        if verdict.amount_in_doubt:
-            trace.note("gate:amount_in_doubt", "ask")
-            return await self._ask_human(
-                message,
-                result,
-                photo_path,
-                "the total is in doubt: it is written over, amended, or disagrees with "
-                "the printed figures",
-            )
-
-        trace.note("gate:confidence", "pass", confidence=verdict.confidence, threshold=threshold)
 
         if self._expenses is None:
             return await self._remember(
@@ -340,7 +344,13 @@ class ExpensePipeline(Intake, Listening, Reporting, Answers, Splitting, Document
                 result=result,
             )
 
-        return await self._file_expense(message, result, photo_path)
+        return await self._file_expense(
+            message,
+            result,
+            photo_path,
+            comment=reconciled.comment,
+            division=reconciled.division,
+        )
 
     async def _file_expense(
         self,
@@ -352,6 +362,7 @@ class ExpensePipeline(Intake, Listening, Reporting, Answers, Splitting, Document
         answered: bool = False,
         asked_why: str = "",
         may_ask: bool = True,
+        division: Sequence[Part] = (),
     ) -> Outcome:
         """Create a row, complete one, recognise one we have, or ask.
 
@@ -362,8 +373,9 @@ class ExpensePipeline(Intake, Listening, Reporting, Answers, Splitting, Document
         carried around in the message log.
 
         `answered` is wider: a person said something about this receipt, agreeing
-        or not, so the gates that put the question (one payment covering several
-        kinds of expense, bills still waiting) are not raised again. `asked_why`
+        or not, so the gates that put the question (bills still waiting, a match
+        in doubt) are not raised again, and nor is reconcile, which only ever
+        sees a fresh reading. `asked_why`
         is what was asked, and a match that comes back with the same reason is
         the same question, so it is taken as settled by the answer.
 
@@ -371,6 +383,11 @@ class ExpensePipeline(Intake, Listening, Reporting, Answers, Splitting, Document
         waiting, run because something else changed. A replay may settle or
         merge, since that is what it is for, but it never asks, and it never
         files a receipt as new: nobody has said yes to that one.
+
+        `division` is the shares the caption divided one payment into. It is
+        carried out only for a payment the books do not already hold: a copy
+        sent twice is still a duplicate, and one that pays bills on file
+        settles them, since those bills already carry the categories.
         """
         incoming = result.classification.expense
         assert incoming is not None  # guaranteed by the Classification validator
@@ -405,19 +422,8 @@ class ExpensePipeline(Intake, Listening, Reporting, Answers, Splitting, Document
                 message_url=url,
             )
 
-        # One payment covering two kinds of expense used to be asked about here.
-        # The classifier's flag was too often wrong to stop a filing on: a bulk
-        # reimbursement worded "equipment and ingredients" was held while five
-        # bills it paid waited. It is recorded for reconcile, which will propose
-        # a split from the books rather than from a guess about the photo.
-        if result.classification.covers_several:
-            trace.note(
-                "covers_several",
-                "noted, not asked",
-                match=match.kind.value,
-                confirmed=confirmed,
-                answered=answered,
-            )
+        if division and match.kind is MatchKind.NEW:
+            return await self._divide_as_stated(message, result, photo_path, division)
 
         if (
             match.kind is MatchKind.NEW

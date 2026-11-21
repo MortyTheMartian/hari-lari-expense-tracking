@@ -1,12 +1,14 @@
 """Saying things in the group and writing every outcome to the log."""
 
 import logging
+from collections.abc import Sequence
 
 from . import trace
 from .classifier import ClassificationResult
 from .matching import Match
 from .outcome import Outcome, evidence_held
 from .pricing import Usage
+from .reconcile import Finding, Kind, Standing, figure
 from .schema import (
     LOCAL_TZ,
     Action,
@@ -25,23 +27,27 @@ log = logging.getLogger(__name__)
 MAX_QUESTIONS = 2
 
 
-def what_to_reply(verdict: Classification, match: Match | None = None) -> str:
+def what_to_reply(
+    verdict: Classification, match: Match | None = None, findings: Sequence[Finding] = ()
+) -> str:
     """What would actually unblock this, said in one line.
 
     An amount nobody could read is the expensive case: one number settles both
     the bill and the transfer that was waiting on it, so it is worth asking for
-    plainly rather than leaving a person to work out what is wanted.
+    plainly rather than leaving a person to work out what is wanted. A
+    discrepancy reconcile found is answered in its own terms: a count that
+    disagrees by the bills' totals, a total in doubt by the one figure.
     """
-    if verdict.covers_several and verdict.expense is not None:
-        # The example carries the shape of an answer rather than demanding it:
-        # "the rest" is how people divide a payment out loud, and typing every
-        # figure when one can be worked out is the sort of thing that gets a
-        # correction left undone.
-        return (
-            "How should I divide it? Reply with the parts, for example "
-            f"'{_a_plausible_share(verdict.expense.amount)} for the first, the rest for "
-            "the other', or 'ok' to file it whole as read."
-        )
+    conflict = next((f for f in findings if f.standing is Standing.CONFLICT), None)
+    if conflict is not None:
+        reply = _reply_to(conflict, verdict)
+        if reply:
+            return reply
+        # Only on a question about the reading itself. One about what a
+        # transfer pays is answered by the bills, and offering to divide it
+        # there invites splitting a reimbursement by category.
+        if verdict.covers_several and verdict.expense is not None:
+            return _how_to_divide(verdict.expense.amount)
     if verdict.more_expenses:
         return (
             f"Reply 'ok' to file all {len(verdict.expenses)} bills as read, or say which "
@@ -65,6 +71,51 @@ def what_to_reply(verdict: Classification, match: Match | None = None) -> str:
     return "Reply 'ok' to file it as read, or with the correct total in IDR."
 
 
+def _reply_to(conflict: Finding, verdict: Classification) -> str:
+    """The answer a discrepancy asks for, or empty to fall back on the usual ones."""
+    documents = verdict.expenses
+    as_read = (
+        "the bill as I read it"
+        if len(documents) == 1
+        else (f"the {len(documents)} bills as I read them")
+    )
+    if conflict.kind in (Kind.COUNT, Kind.FIGURES):
+        example = ", ".join(figure(amount) for amount in conflict.stated)
+        listing = f", for example '{example}'" if example else ""
+        return (
+            f"Reply 'ok' to file {as_read}, or with every bill's total in the order "
+            f"they appear{listing}."
+        )
+    if conflict.kind is Kind.TOTAL:
+        return f"Reply 'ok' to file {as_read}, or say which bill is wrong and what its total is."
+    if conflict.kind is Kind.DIVISION and verdict.expense is not None:
+        return _how_to_divide(verdict.expense.amount)
+    if conflict.kind is Kind.UNREADABLE and len(documents) == 1:
+        return (
+            f"Reply 'ok' if {figure(documents[0].amount)} is right, or with the correct "
+            "total in IDR."
+        )
+    if conflict.kind is Kind.UNREADABLE:
+        return f"Reply 'ok' to file {as_read}, or say which bill is wrong and what its total is."
+    return ""
+
+
+def _how_to_divide(total: float) -> str:
+    # The example carries the shape of an answer rather than demanding it:
+    # "the rest" is how people divide a payment out loud, and typing every
+    # figure when one can be worked out is the sort of thing that gets a
+    # correction left undone.
+    return (
+        "How should I divide it? Reply with the parts, for example "
+        f"'{_a_plausible_share(total)} for the first, the rest for the other', "
+        "or 'ok' to file it whole as read."
+    )
+
+
+def _unstop(sentence: str) -> str:
+    return sentence.rstrip(" .")
+
+
 def _a_plausible_share(total: float) -> str:
     """A round figure under the total, so the example reads like a real answer."""
     half = int(total) // 2
@@ -83,11 +134,12 @@ class Reporting:
         why: str,
         match: Match | None = None,
         message_url: str | None = None,
+        findings: Sequence[Finding] = (),
     ) -> Outcome:
         if await self._log.times_asked(message.chat.id, message.message_id) >= MAX_QUESTIONS:
             return await self._park(message, result, photo_path, why, message_url)
         pending = await self._recent_questions(message)
-        text = self._question(message, result, why, match, pending)
+        text = self._question(message, result, why, match, pending, findings)
         trace.note("ask", "asked the group", why=why, also_waiting=len(pending))
 
         # Asked in the group, as a reply to the receipt itself. The photos are
@@ -222,15 +274,22 @@ class Reporting:
         why: str,
         match: Match | None = None,
         pending: list[MessageRecord] | None = None,
+        findings: Sequence[Finding] = (),
     ) -> str:
-        """Everything needed to answer from a phone, without opening the sheet."""
+        """Everything needed to answer from a phone, without opening the sheet.
+
+        It opens with the discrepancy itself, figures and all ("You said 4
+        bills; I can read 3: ..."), because that is what the person has to
+        settle, and a heading that only says a decision is needed leaves them
+        to find out which one from the lines below.
+        """
         verdict = result.classification
-        lines = [
-            "I need a decision on an expense.",
-            "",
-            f"Why: {why}.",
-            f"What I saw: {verdict.note}",
-        ]
+        conflicts = [f for f in findings if f.standing is Standing.CONFLICT]
+        if conflicts:
+            lead = [f"{_unstop(f.said)}." for f in conflicts]
+        else:
+            lead = [f"I need a decision on this expense: {_unstop(why)}."]
+        lines = [*lead, "", f"What I saw: {verdict.note}"]
         if verdict.more_expenses:
             lines += ["", f"{len(verdict.expenses)} bills on this photo:"]
             for order in verdict.expenses:
@@ -263,7 +322,7 @@ class Reporting:
                 lines.append(f"  {when}  {record.summary}")
         if message.body:
             lines += ["", f"The sender wrote: {message.body}"]
-        lines += ["", what_to_reply(verdict, match)]
+        lines += ["", what_to_reply(verdict, match, conflicts)]
         return "\n".join(lines)
 
     async def _remember(
