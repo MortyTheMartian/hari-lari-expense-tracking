@@ -17,6 +17,7 @@ from dataclasses import dataclass
 
 from . import trace
 from .brief import Brief, Intent
+from .dialogue import stored_question
 from .outcome import stored_verdict
 from .pricing import Usage
 from .replies import Answer, Reply, parse_reply
@@ -131,11 +132,16 @@ def describe_question(question: MessageRecord) -> OpenQuestion:
     """
     verdict = stored_verdict(question)
     expense = verdict.expense if verdict is not None else None
+    kept = stored_question(question)
+    if kept is not None:
+        expects = kept.expects
+    else:
+        expects = what_to_reply(verdict) if verdict is not None else ""
     return OpenQuestion(
         message_id=question.message_id,
         about=question.summary,
         asked=question.detail,
-        expects=what_to_reply(verdict) if verdict is not None else "",
+        expects=expects,
         amount_k_idr=int(expense.amount / 1000) if expense and expense.amount else None,
     )
 
@@ -174,6 +180,9 @@ class Listening:
             if targeted is not None:
                 questions = [targeted, *questions]
             asked_as = await self._asked_as(message)
+            reopened = await self._parked_replied_to(message, asked_as)
+            if reopened is not None:
+                questions = [reopened, *questions]
             hinted = await self._question_replied_to(message, questions, asked_as)
 
         conversation = await self._conversation(message, questions, targeted, asked_as)

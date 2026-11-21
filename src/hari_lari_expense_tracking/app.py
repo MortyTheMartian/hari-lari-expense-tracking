@@ -20,6 +20,9 @@ log = logging.getLogger(__name__)
 
 WEBHOOK_PATH = "/telegram/webhook"
 SECRET_HEADER = "x-telegram-bot-api-secret-token"
+TICK_PATH = "/tick"
+# Sent by the scheduler that calls TICK_PATH, holding the same secret as the webhook.
+TICK_SECRET_HEADER = "x-tick-secret"
 
 
 class JsonFormatter(logging.Formatter):
@@ -135,6 +138,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             log.exception("update %s failed and will not be retried", update.update_id)
             await pipeline.report_failure(update, error)
 
+        return Response(status_code=200)
+
+    # Called by Cloud Scheduler, so that questions are chased and held
+    # transfers released in the hours nobody writes in the group.
+    @app.post(TICK_PATH)
+    async def tick(
+        request: Request,
+        secret: str | None = Header(default=None, alias=TICK_SECRET_HEADER),
+    ) -> Response:
+        if not hmac.compare_digest(secret or "", resolved.telegram_webhook_secret):
+            log.warning("rejected a tick with a bad secret")
+            return Response(status_code=403)
+        try:
+            await request.app.state.pipeline.tick()
+        except Exception:
+            log.exception("the scheduled tick failed")
+            return Response(status_code=500)
         return Response(status_code=200)
 
     return app

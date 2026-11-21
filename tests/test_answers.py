@@ -153,12 +153,13 @@ async def test_the_owner_is_told_what_was_answered_and_by_whom(telegram, setting
 
 
 async def test_an_unusable_answer_is_queried_rather_than_guessed(telegram, settings, stores):
-    """ "260" could be 260 rupiah or 260 thousand, so it is sent back."""
+    """ "260" could be 260 rupiah or 260 thousand, so it is sent back as the follow-up."""
     pipeline = await ask_about_an_unreadable_bill(telegram, settings, stores)
 
     outcome = await send(pipeline, message_id=8, text="260", reply_to=telegram.last_question_id)
 
-    assert outcome.action is Action.IGNORED
+    assert outcome.action is Action.ASKED_HUMAN
+    assert await stores[0].times_asked(GROUP_CHAT_ID, 7) == 2
     assert rows(settings) == []
     assert any("260000 or 260k" in text for text in telegram.texts_to(GROUP_CHAT_ID))
 

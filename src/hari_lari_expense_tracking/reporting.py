@@ -2,11 +2,13 @@
 
 import logging
 from collections.abc import Sequence
+from datetime import UTC, datetime
 
 from . import trace
 from .classifier import ClassificationResult
+from .dialogue import Question, Slot, stored_question
 from .matching import Match
-from .outcome import Outcome, evidence_held
+from .outcome import Outcome, evidence_held, stored_plan, stored_verdict
 from .plan import Plan
 from .pricing import Usage
 from .reconcile import Finding, Kind, Standing, figure
@@ -31,7 +33,14 @@ MAX_QUESTIONS = 2
 def what_to_reply(
     verdict: Classification, match: Match | None = None, findings: Sequence[Finding] = ()
 ) -> str:
-    """What would actually unblock this, said in one line.
+    """What would actually unblock this, said in one line."""
+    return asking_for(verdict, match, findings)[2]
+
+
+def asking_for(
+    verdict: Classification, match: Match | None = None, findings: Sequence[Finding] = ()
+) -> tuple[Slot, int | None, str]:
+    """The slot a question waits for, the document it is about, and how to answer it.
 
     An amount nobody could read is the expensive case: one number settles both
     the bill and the transfer that was waiting on it, so it is worth asking for
@@ -42,38 +51,51 @@ def what_to_reply(
     conflict = next((f for f in findings if f.standing is Standing.CONFLICT), None)
     if conflict is not None:
         reply = _reply_to(conflict, verdict)
-        if reply:
+        if reply is not None:
             return reply
         # Only on a question about the reading itself. One about what a
         # transfer pays is answered by the bills, and offering to divide it
         # there invites splitting a reimbursement by category.
         if verdict.covers_several and verdict.expense is not None:
-            return _how_to_divide(verdict.expense.amount)
+            return Slot.DIVISION, 0, _how_to_divide(verdict.expense.amount)
     if verdict.more_expenses:
         return (
+            Slot.AMOUNTS,
+            None,
             f"Reply 'ok' to file all {len(verdict.expenses)} bills as read, or say which "
-            "bill is wrong and what its total is."
+            "bill is wrong and what its total is.",
         )
     if match is not None and match.missing_k is not None:
         return (
+            Slot.MISSING_BILL,
+            None,
             f"Reply with the total of the missing bill in IDR (about "
-            f"{match.missing_k} k), or 'alone' to file this transfer as its own expense."
+            f"{match.missing_k} k), or 'alone' to file this transfer as its own expense.",
+        )
+    if match is not None and match.candidates:
+        # The rows on file are listed above the question: it is yes or no.
+        return (
+            Slot.CONFIRM,
+            0,
+            "Reply 'ok' if that is right, or 'alone' to file it as its own expense.",
         )
     if verdict.document_type is DocumentType.TRANSFER_RECEIPT:
         # A figure typed here is read as the missing bill's, never as this
         # transfer's: a bank screenshot's total was never in doubt.
         return (
+            Slot.MISSING_BILL,
+            None,
             "Reply with the total of the bill I could not read, "
-            "or 'alone' to file this transfer as its own expense."
+            "or 'alone' to file this transfer as its own expense.",
         )
     expense = verdict.expense
     if expense is None or expense.amount <= 0:
-        return "Reply with the total in IDR, or 'no' if this is not an expense."
-    return "Reply 'ok' to file it as read, or with the correct total in IDR."
+        return Slot.AMOUNT, 0, "Reply with the total in IDR, or 'no' if this is not an expense."
+    return Slot.AMOUNT, 0, "Reply 'ok' to file it as read, or with the correct total in IDR."
 
 
-def _reply_to(conflict: Finding, verdict: Classification) -> str:
-    """The answer a discrepancy asks for, or empty to fall back on the usual ones."""
+def _reply_to(conflict: Finding, verdict: Classification) -> tuple[Slot, int | None, str] | None:
+    """The answer a discrepancy asks for, or None to fall back on the usual ones."""
     documents = verdict.expenses
     as_read = (
         "the bill as I read it"
@@ -84,26 +106,40 @@ def _reply_to(conflict: Finding, verdict: Classification) -> str:
         example = ", ".join(figure(amount) for amount in conflict.stated)
         listing = f", for example '{example}'" if example else ""
         return (
+            Slot.AMOUNTS,
+            None,
             f"Reply 'ok' to file {as_read}, or with every bill's total in the order "
-            f"they appear{listing}."
+            f"they appear{listing}.",
         )
     if conflict.kind is Kind.TOTAL:
-        return f"Reply 'ok' to file {as_read}, or say which bill is wrong and what its total is."
+        return (
+            Slot.AMOUNTS,
+            None,
+            f"Reply 'ok' to file {as_read}, or say which bill is wrong and what its total is.",
+        )
     if conflict.kind is Kind.DIVISION and verdict.expense is not None:
-        return _how_to_divide(verdict.expense.amount)
+        return Slot.DIVISION, 0, _how_to_divide(verdict.expense.amount)
     if conflict.kind is Kind.UNREADABLE and len(documents) == 1:
         return (
+            Slot.AMOUNT,
+            0,
             f"Reply 'ok' if {figure(documents[0].amount)} is right, or with the correct "
-            "total in IDR."
+            "total in IDR.",
         )
     if conflict.kind is Kind.UNREADABLE:
-        return f"Reply 'ok' to file {as_read}, or say which bill is wrong and what its total is."
+        return (
+            Slot.AMOUNTS,
+            None,
+            f"Reply 'ok' to file {as_read}, or say which bill is wrong and what its total is.",
+        )
     if conflict.kind is Kind.MISSING_BILLS:
         return (
+            Slot.BILLS,
+            None,
             "Send the missing bills and I will settle them with it, or reply 'alone' to "
-            "file this transfer as its own expense."
+            "file this transfer as its own expense.",
         )
-    return ""
+    return None
 
 
 def _how_to_divide(total: float) -> str:
@@ -142,13 +178,43 @@ class Reporting:
         message_url: str | None = None,
         findings: Sequence[Finding] = (),
         plan: Plan | None = None,
+        declared: int | None = None,
     ) -> Outcome:
-        """Put the receipt to the group. `plan` is what a yes will carry out."""
-        if await self._log.times_asked(message.chat.id, message.message_id) >= MAX_QUESTIONS:
-            return await self._park(message, result, photo_path, why, message_url)
+        """Put the receipt to the group. `plan` is what a yes will carry out.
+
+        `declared` is the count of documents the caption gave, which an answer
+        listing every bill's total is held against.
+        """
+        times = await self._log.times_asked(message.chat.id, message.message_id)
+        if times >= MAX_QUESTIONS:
+            return await self._park(message, result, photo_path, why, message_url, plan=plan)
         pending = await self._recent_questions(message)
         text = self._question(message, result, why, match, pending, findings)
-        trace.note("ask", "asked the group", why=why, also_waiting=len(pending))
+        verdict = result.classification
+        conflicts = [f for f in findings if f.standing is Standing.CONFLICT]
+        slot, document, expects = asking_for(verdict, match, conflicts)
+        transfer = (
+            verdict.expense if verdict.document_type is DocumentType.TRANSFER_RECEIPT else None
+        )
+        question = Question(
+            slot=slot,
+            document=document,
+            expects=expects,
+            plan_id=plan.id if plan is not None else None,
+            attempt=times + 1,
+            asked_at=self._now(),
+            stated=[amount for f in conflicts for amount in f.stated],
+            declared=declared,
+            transfer_idr=transfer.amount_idr if transfer is not None else None,
+        )
+        trace.note(
+            "ask",
+            "asked the group",
+            why=why,
+            also_waiting=len(pending),
+            slot=slot.value,
+            attempt=question.attempt,
+        )
 
         # Asked in the group, as a reply to the receipt itself. The photos are
         # here, so this is where the question can actually be looked at and
@@ -164,6 +230,7 @@ class Reporting:
             message_url=message_url,
             question_message_id=question_message_id,
             plan=plan,
+            question=question,
         )
 
     async def _park(
@@ -173,13 +240,17 @@ class Reporting:
         photo_path: str | None,
         why: str,
         message_url: str | None = None,
+        plan: Plan | None = None,
+        question: Question | None = None,
     ) -> Outcome:
         """Stop asking about a receipt, and tell the owner it needs a person.
 
         Parked is not open: the log's newest word on the receipt is no longer a
-        question, so no answer replays it and no gate asks about it again. The
-        group is told so that the silence is not mistaken for agreement, and the
-        owner gets everything needed to file it by hand.
+        question, so nothing replays it, no gate asks about it again and it is
+        not chased. The group is told so that the silence is not mistaken for
+        agreement, and the owner gets everything needed to file it by hand.
+        The plan and the question are kept on the record, because a reply to
+        the receipt or to its question still reopens it (see `listening.py`).
         """
         verdict = result.classification
         trace.note("park", "asked twice already", why=why)
@@ -204,6 +275,8 @@ class Reporting:
             photo_path,
             result=result,
             message_url=message_url,
+            plan=plan,
+            question=question,
         )
 
     async def _say_in_group(self, message: Message, text: str) -> int | None:
@@ -346,6 +419,7 @@ class Reporting:
         question_message_id: int | None = None,
         usage: Usage | None = None,
         plan: Plan | None = None,
+        question: Question | None = None,
     ) -> Outcome:
         verdict: Classification | None = result.classification if result else None
         photo = message.largest_photo
@@ -373,6 +447,7 @@ class Reporting:
                 classification=verdict.model_dump(mode="json") if verdict else None,
                 trace=decisions.snapshot(action.value, detail) if decisions else None,
                 plan=plan.model_dump(mode="json") if plan is not None else None,
+                question=question.model_dump(mode="json") if question is not None else None,
                 model=usage.model if usage else "",
                 input_tokens=usage.input_tokens if usage else 0,
                 cached_input_tokens=usage.cached_input_tokens if usage else 0,
@@ -385,3 +460,39 @@ class Reporting:
 
     def _model_name(self) -> str:
         return self._settings.openai_model
+
+    def _question_on(self, record: MessageRecord) -> Question:
+        """The question a record asked, rebuilt from its reading if it predates kept questions."""
+        question = stored_question(record)
+        if question is not None:
+            return question
+        verdict = stored_verdict(record)
+        plan = stored_plan(record)
+        if verdict is None:
+            slot, document, expects = (
+                Slot.AMOUNT,
+                0,
+                "Reply with the total in IDR, or 'no' if this is not an expense.",
+            )
+            transfer = None
+        else:
+            slot, document, expects = asking_for(verdict)
+            transfer = (
+                verdict.expense if verdict.document_type is DocumentType.TRANSFER_RECEIPT else None
+            )
+        return Question(
+            slot=slot,
+            document=document,
+            expects=expects,
+            plan_id=plan.id if plan is not None else None,
+            asked_at=record.received_at,
+            transfer_idr=transfer.amount_idr if transfer is not None else None,
+        )
+
+    def _now(self) -> datetime:
+        """The group's clock: when the message being handled was sent, or now outside one.
+
+        A question is dated by it and chased by it, so a replayed afternoon
+        keeps its half hours, as a held transfer does.
+        """
+        return self._clock or datetime.now(UTC)

@@ -138,6 +138,19 @@ uv run expense-bot set-webhook https://<your-cloud-run-host>/telegram/webhook
 uv run expense-bot delete-webhook   # to go back to polling
 ```
 
+A question nobody answers is chased rather than forgotten: one reminder after 30 minutes,
+then at 08:00 Bali the next morning the owner is told and the receipt is parked (a reply to
+it or to its question still reopens it). Every message checks for this on its way out, and
+so does each pass of `poll`. With the webhook, a quiet group needs a schedule as well, so
+have Cloud Scheduler call `/tick` with the webhook secret:
+
+```bash
+gcloud scheduler jobs create http expense-bot-tick --location=<region> \
+  --schedule="*/15 * * * *" --http-method=POST \
+  --uri=https://<your-cloud-run-host>/tick \
+  --headers="X-Tick-Secret=$TELEGRAM_WEBHOOK_SECRET"
+```
+
 To work on the classifier, run it straight against image files, with no Telegram involved.
 This prints the verdict and what the call cost side by side, which is the only honest way
 to weigh accuracy against price:

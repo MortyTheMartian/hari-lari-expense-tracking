@@ -9,10 +9,12 @@ message Telegram delivers twice never reaches it either.
 import asyncio
 import logging
 from collections.abc import Sequence
+from datetime import UTC, datetime
 
 from . import trace
 from .answers import Answers
 from .brief import Brief, Part, SpeechAct
+from .chasing import Chasing
 from .classifier import ClassificationResult
 from .config import Settings
 from .executing import Executing
@@ -42,7 +44,9 @@ from .understand import Understander
 log = logging.getLogger(__name__)
 
 
-class ExpensePipeline(Intake, Listening, Reporting, Answers, Splitting, Executing, Holding):
+class ExpensePipeline(
+    Intake, Listening, Reporting, Answers, Splitting, Executing, Holding, Chasing
+):
     """One message at a time, from the webhook to a row, a question or nothing."""
 
     def __init__(
@@ -63,6 +67,8 @@ class ExpensePipeline(Intake, Listening, Reporting, Answers, Splitting, Executin
         self._recipients = recipients or RecipientBook.from_csv(settings.recipient_aliases_file)
         self._understander = understander
         self._one_at_a_time = asyncio.Lock()
+        # The group's clock while a message is handled; see `_now`.
+        self._clock: datetime | None = None
 
     async def handle(self, update: Update) -> Outcome:
         """One message at a time, because every decision reads the books first.
@@ -79,13 +85,34 @@ class ExpensePipeline(Intake, Listening, Reporting, Answers, Splitting, Executin
         """
         message = update.effective_message
         async with self._one_at_a_time:
-            with trace.tracing(
-                message.chat.id if message else None, message.message_id if message else None
-            ) as decisions:
-                outcome = await self._handle(update)
-                if message is not None:
-                    log.info("%s; outcome=%s", decisions.summary(), outcome.action.value)
-                return outcome
+            self._clock = (
+                datetime.fromtimestamp(message.date, UTC) if message and message.date else None
+            )
+            try:
+                with trace.tracing(
+                    message.chat.id if message else None, message.message_id if message else None
+                ) as decisions:
+                    outcome = await self._handle(update)
+                    if message is not None:
+                        log.info("%s; outcome=%s", decisions.summary(), outcome.action.value)
+                    return outcome
+            finally:
+                self._clock = None
+
+    async def tick(self) -> None:
+        """Chase unanswered questions and release held transfers, with no message to prompt it.
+
+        Called on a schedule, so that a quiet group still gets its reminder
+        and the owner still hears in the morning. Every message does the same
+        on its way out; this only covers the hours nobody writes.
+        """
+        async with self._one_at_a_time:
+            self._clock = datetime.now(UTC)
+            try:
+                await self._chase()
+                await self._release_held(self._clock)
+            finally:
+                self._clock = None
 
     async def _handle(self, update: Update) -> Outcome:
         message = update.effective_message
@@ -113,11 +140,16 @@ class ExpensePipeline(Intake, Listening, Reporting, Answers, Splitting, Executin
             )
 
         outcome = await self._take_in(message)
-        # Whatever this message was, the books or the clock may have moved for
-        # a transfer held for its bills. Its own outcome stands either way: it
-        # is already logged, and the next message looks at the held ones again.
+        # Whatever this message was, the clock has moved for the questions
+        # still waiting, and the books or the clock may have moved for a
+        # transfer held for its bills. Its own outcome stands either way: it is
+        # already logged, and the next message looks at them all again.
         try:
-            await self._release_held(message)
+            await self._chase()
+        except Exception:
+            log.exception("chasing the open questions after %s failed", message.message_id)
+        try:
+            await self._release_held(self._now())
         except Exception:
             log.exception("replaying the held transfers after %s failed", message.message_id)
         return outcome
@@ -321,7 +353,12 @@ class ExpensePipeline(Intake, Listening, Reporting, Answers, Splitting, Executin
         result = ClassificationResult(reconciled.classification, result.usage)
         if reconciled.standing is Standing.CONFLICT:
             return await self._ask_human(
-                message, result, photo_path, reconciled.why, findings=reconciled.conflicts
+                message,
+                result,
+                photo_path,
+                reconciled.why,
+                findings=reconciled.conflicts,
+                declared=brief.declared_count if brief is not None else None,
             )
 
         if self._expenses is None:

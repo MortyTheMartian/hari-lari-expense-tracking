@@ -116,6 +116,12 @@ async def _poll(settings: Settings, local: bool) -> int:
                 print(f"  {where} from {who}: {outcome}")
                 if message is not None:
                     _announce_chat(settings, message, announced)
+            # What the scheduler does for the webhook: a quiet group still has
+            # its questions chased.
+            try:
+                await pipeline.tick()
+            except Exception as exc:  # noqa: BLE001 - keep polling through failures
+                print(f"  chasing the open questions failed: {exc}")
 
 
 async def _updates_despite_the_network(

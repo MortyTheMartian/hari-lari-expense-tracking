@@ -78,6 +78,11 @@ class MessageRecord(BaseModel):
     # existed, and for anything that was not filed or asked about.
     plan: dict | None = None
 
+    # On a question: the slot it waits for, the plan a yes carries out, which
+    # attempt it is and when it was asked. See `dialogue.py`. None for
+    # questions asked before this column existed, and for everything else.
+    question: dict | None = None
+
     model: str = ""
     input_tokens: int = 0
     cached_input_tokens: int = 0
@@ -126,7 +131,7 @@ class MessageLog(Protocol):
 
     async def record(self, record: MessageRecord) -> None: ...
 
-    async def open_questions(self, since: datetime) -> list[MessageRecord]: ...
+    async def open_questions(self, since: datetime | None = None) -> list[MessageRecord]: ...
 
     async def question_asked_as(
         self, chat_id: int, question_message_id: int
@@ -151,17 +156,21 @@ class ExpenseStore(Protocol):
     async def delete_expense(self, expense: ExpenseRecord) -> None: ...
 
 
-def is_recent_question(record: MessageRecord, since: datetime) -> bool:
-    return record.is_open_question and record.received_at >= since
+def is_recent_question(record: MessageRecord, since: datetime | None) -> bool:
+    return record.is_open_question and (since is None or record.received_at >= since)
 
 
-def latest_open_questions(records: Iterable[MessageRecord], since: datetime) -> list[MessageRecord]:
+def latest_open_questions(
+    records: Iterable[MessageRecord], since: datetime | None = None
+) -> list[MessageRecord]:
     """Questions still waiting, counting only the last word on each receipt.
 
     The log is append-only, so answering a question leaves the record that
     asked it in place. Only the newest record for a message says what is
     currently true of it, and ignoring that would offer the same question
-    forever after it had been settled.
+    forever after it had been settled. With no `since`, every question still
+    waiting, however old: one nobody answers is chased and then parked, never
+    quietly forgotten (see `chasing.py`).
     """
     newest: dict[tuple[int, int], MessageRecord] = {}
     for record in records:
@@ -218,7 +227,8 @@ def times_asked(records: Iterable[MessageRecord], chat_id: int, message_id: int)
 
     Counted from the log's own records, because the log is append-only and every
     question leaves one. This is what lets the bot stop at two: a receipt that
-    two questions could not settle is not going to be settled by a third.
+    two questions could not settle is not going to be settled by a third. A
+    reminder of a question is not another question, so it is not counted.
     """
     return sum(
         1
@@ -226,6 +236,7 @@ def times_asked(records: Iterable[MessageRecord], chat_id: int, message_id: int)
         if record.chat_id == chat_id
         and record.message_id == message_id
         and record.action is Action.ASKED_HUMAN
+        and not (record.question or {}).get("reminder")
     )
 
 
@@ -281,7 +292,7 @@ class JsonlMessageLog:
             handle.write(record.model_dump_json() + "\n")
         self._seen.add(record.key)
 
-    async def open_questions(self, since: datetime) -> list[MessageRecord]:
+    async def open_questions(self, since: datetime | None = None) -> list[MessageRecord]:
         return latest_open_questions(self._records(), since)
 
     async def question_asked_as(
@@ -371,7 +382,7 @@ class MemoryMessageLog:
     async def record(self, record: MessageRecord) -> None:
         self.records.append(record)
 
-    async def open_questions(self, since: datetime) -> list[MessageRecord]:
+    async def open_questions(self, since: datetime | None = None) -> list[MessageRecord]:
         return latest_open_questions(self.records, since)
 
     async def question_asked_as(

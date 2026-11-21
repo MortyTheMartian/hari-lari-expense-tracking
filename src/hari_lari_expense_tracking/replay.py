@@ -333,7 +333,9 @@ class ReplayResult:
         return [
             Asked(record.message_id, record.detail, record.question_message_id)
             for record in self.records
-            if record.action is Action.ASKED_HUMAN and record.question_message_id is not None
+            if record.action is Action.ASKED_HUMAN
+            and record.question_message_id is not None
+            and not (record.question or {}).get("reminder")
         ]
 
 

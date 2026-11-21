@@ -134,18 +134,19 @@ def test_a_column_added_on_the_end_is_filled_in_rather_than_refused(log):
     that adds a column from needing the log emptied by hand first.
     """
     workbook, tab = log
-    tab.rows[0] = MESSAGE_LOG_COLUMNS[:-5]
-    tab.append_row(["" for _ in MESSAGE_LOG_COLUMNS[:-5]])
+    tab.rows[0] = MESSAGE_LOG_COLUMNS[:-6]
+    tab.append_row(["" for _ in MESSAGE_LOG_COLUMNS[:-6]])
 
     assert workbook._refresh_log_headers() == [
-        f"{MESSAGE_LOG_TAB} (added {', '.join(MESSAGE_LOG_COLUMNS[-5:])})"
+        f"{MESSAGE_LOG_TAB} (added {', '.join(MESSAGE_LOG_COLUMNS[-6:])})"
     ]
-    assert MESSAGE_LOG_COLUMNS[-5:] == [
+    assert MESSAGE_LOG_COLUMNS[-6:] == [
         "photo_path",
         "message_date",
         "file_id",
         "trace",
         "plan",
+        "question",
     ], "each appended last, in the order it was added"
     assert tab.rows[0] == MESSAGE_LOG_COLUMNS
 

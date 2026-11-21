@@ -116,6 +116,9 @@ MESSAGE_LOG_COLUMNS = [
     # What filing did or a question proposed, as JSON, so that an answer can
     # carry it out. On the end for the same reason as `photo_path`.
     "plan",
+    # On a question, as JSON: the slot it waits for, its plan's id, which
+    # attempt it is and when it was asked. On the end for the same reason.
+    "question",
 ]
 
 _MESSAGE_ID_COLUMN = MESSAGE_LOG_COLUMNS.index("message_id") + 1
@@ -541,6 +544,7 @@ class SheetsWorkbook:
             row["classification"] = self._decode_classification(row.get("classification"))
             row["trace"] = self._decode_classification(row.get("trace"))
             row["plan"] = self._decode_classification(row.get("plan"))
+            row["question"] = self._decode_classification(row.get("question"))
             # Blanks are what an unset number looks like in a cell, and they
             # are not what the model means by "absent".
             row = {key: value for key, value in row.items() if value != ""}
@@ -550,7 +554,7 @@ class SheetsWorkbook:
                 continue
         return records
 
-    def _open_questions(self, since: datetime) -> list[MessageRecord]:
+    def _open_questions(self, since: datetime | None) -> list[MessageRecord]:
         return latest_open_questions(self._read_log(), since)
 
     def _question_asked_as(self, chat_id: int, question_message_id: int) -> MessageRecord | None:
@@ -600,7 +604,7 @@ class SheetsMessageLog:
     async def record(self, record: MessageRecord) -> None:
         await asyncio.to_thread(self._workbook._record, record)
 
-    async def open_questions(self, since: datetime) -> list[MessageRecord]:
+    async def open_questions(self, since: datetime | None = None) -> list[MessageRecord]:
         return await asyncio.to_thread(self._workbook._open_questions, since)
 
     async def question_asked_as(

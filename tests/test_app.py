@@ -1,7 +1,13 @@
 import pytest
 from fastapi.testclient import TestClient
 
-from hari_lari_expense_tracking.app import SECRET_HEADER, WEBHOOK_PATH, create_app
+from hari_lari_expense_tracking.app import (
+    SECRET_HEADER,
+    TICK_PATH,
+    TICK_SECRET_HEADER,
+    WEBHOOK_PATH,
+    create_app,
+)
 from hari_lari_expense_tracking.sheets import SheetUnavailable
 
 from .conftest import OWNER_CHAT_ID, make_update
@@ -131,6 +137,19 @@ def test_a_handled_update_does_not_alarm_the_owner(client, settings, telegram):
     )
 
     assert not any("failed" in text for text in telegram.texts_to(OWNER_CHAT_ID))
+
+
+def test_a_tick_without_the_secret_is_refused(client):
+    assert client.post(TICK_PATH).status_code == 403
+    assert client.post(TICK_PATH, headers={TICK_SECRET_HEADER: "nope"}).status_code == 403
+
+
+def test_a_signed_tick_is_run(client, settings):
+    response = client.post(
+        TICK_PATH, headers={TICK_SECRET_HEADER: settings.telegram_webhook_secret}
+    )
+
+    assert response.status_code == 200
 
 
 def test_logging_is_json_on_stdout_at_info(settings, capsys):

@@ -20,7 +20,7 @@ sent in answer to it settle it without anyone having to say so.
 """
 
 import logging
-from datetime import UTC, datetime
+from datetime import datetime
 
 from . import trace
 from .classifier import ClassificationResult
@@ -29,22 +29,21 @@ from .plan import HOLD_LIMIT, Waiting
 from .pricing import Usage
 from .schema import Action
 from .store import MessageRecord
-from .telegram import Message
 
 log = logging.getLogger(__name__)
 
 
-def _held_long_enough(record: MessageRecord, now: Message) -> bool:
+def _held_long_enough(record: MessageRecord, now: datetime) -> bool:
     """By the group's own clock, so a replayed afternoon keeps its half hours."""
-    if record.message_date and now.date:
-        return now.date - record.message_date >= HOLD_LIMIT.total_seconds()
-    return datetime.now(UTC) - record.received_at >= HOLD_LIMIT
+    if record.message_date:
+        return now.timestamp() - record.message_date >= HOLD_LIMIT.total_seconds()
+    return now - record.received_at >= HOLD_LIMIT
 
 
 class Holding:
     """Held transfers, replayed until they settle, are filed, or are asked about."""
 
-    async def _release_held(self, now: Message) -> list[str]:
+    async def _release_held(self, now: datetime) -> list[str]:
         """Replay every held transfer against the books as they now stand.
 
         Returns what was settled, for a confirmation to mention. A failure
@@ -86,7 +85,7 @@ class Holding:
         return settled
 
     async def _release(
-        self, record: MessageRecord, now: Message, bills_asked_about: set[int]
+        self, record: MessageRecord, now: datetime, bills_asked_about: set[int]
     ) -> Outcome | None:
         plan = stored_plan(record)
         verdict = stored_verdict(record)

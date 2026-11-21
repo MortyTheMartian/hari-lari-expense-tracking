@@ -249,6 +249,15 @@ class Brief(BaseModel):
         return figures[0] if len(figures) == 1 else None
 
     @property
+    def figures(self) -> list[int]:
+        """Every figure given for a bill or for nothing in particular, in the order written."""
+        return [
+            item.amount_idr
+            for item in self.items
+            if item.amount_idr is not None and item.role is not Role.TRANSFER
+        ]
+
+    @property
     def parts(self) -> list[Part]:
         """The shares of a division, in the form `expenses.divide` checks."""
         if self.intent is not Intent.SPLITS_THE_EXPENSE:

@@ -427,7 +427,7 @@ async def test_a_division_that_does_not_add_up_files_nothing(telegram, settings,
 
     outcome = await send(pipeline, message_id=2, text="4jt kitchen, 2,5jt builder")
 
-    assert outcome.action is Action.IGNORED
+    assert outcome.action is Action.ASKED_HUMAN, "asked once more, as the follow-up"
     assert rows(settings) == [], "nothing at all, not the part that did add up"
     assert "short by 500.000 IDR" in telegram.texts_to(GROUP_CHAT_ID)[-1]
 

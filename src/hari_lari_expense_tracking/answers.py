@@ -1,11 +1,12 @@
 """Reading a typed answer to an open question and acting on it."""
 
 import logging
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 
 from . import trace
 from .brief import Intent, Part
 from .classifier import ClassificationResult
+from .dialogue import asked_at, misfit
 from .expenses import (
     build_expense,
 )
@@ -35,6 +36,7 @@ log = logging.getLogger(__name__)
 # How far back a question looks for other photos recently given up on. Long
 # enough to cover a batch being photographed one receipt at a time, short enough
 # that an unrelated question from the morning is not offered as the explanation.
+# It no longer limits which questions are open: that is `chasing.py`'s job.
 QUESTION_MEMORY = timedelta(minutes=30)
 
 
@@ -116,7 +118,66 @@ class Answers:
             read_by=reading.read_by.value,
         )
         if asked is None:
-            return None if intent is None else await self._not_understood(message, reading)
+            if intent is None:
+                return None
+            # A reply to the question names the receipt even when the words
+            # cannot be used, so the question is put again more specifically
+            # and counts as its follow-up. Without that gesture it is not
+            # known which receipt the words were meant for, and nothing is
+            # counted against one.
+            hinted = heard.hinted
+            filed = targeted is not None and hinted is not None and hinted.key == targeted.key
+            if hinted is not None and not filed and stored_verdict(hinted) is not None:
+                note = reading.brief.note if reading.read_by is ReadBy.MODEL else ""
+                said = note or what_went_wrong(parse_reply(message.body))
+                return await self._follow_up(
+                    message, hinted, said, usage=reading.charged, restate=True
+                )
+            return await self._not_understood(message, reading)
+
+        verdict = stored_verdict(asked)
+        receipt = message_from(asked)
+        correcting = targeted is not None and asked.key == targeted.key
+        parts = reading.brief.parts
+        if verdict is not None and verdict.expense is not None:
+            if intent is Intent.SPLITS_THE_EXPENSE and await self._lists_the_open_bills(
+                receipt, verdict, parts
+            ):
+                # "260k Restoware, 99k Toko 39, ..." names bills already in the
+                # books. That is "this pays these", not a division, and dividing it
+                # demands the parts equal the receipt to the rupiah, which bills
+                # rounded up to the thousand never do.
+                intent = Intent.AGREES
+            question = self._question_on(asked)
+            wrong = misfit(
+                question,
+                verdict,
+                intent,
+                amount,
+                figures=reading.brief.figures,
+                parts=parts,
+                needs_reading=parse_reply(message.body).needs_reading,
+            )
+            trace.note(
+                "slot",
+                "not filled" if wrong else "filled",
+                slot=question.slot.value,
+                plan=question.plan_id,
+                attempt=question.attempt,
+                why=wrong or None,
+            )
+            if wrong and correcting:
+                # A receipt already in the books is not asked about: its row
+                # stands until a correction that can be used arrives.
+                await self._say_in_group(message, wrong)
+                return await self._remember(
+                    message,
+                    Action.IGNORED,
+                    f"a correction to message {asked.message_id} that cannot be used: {wrong}",
+                    usage=reading.charged,
+                )
+            if wrong:
+                return await self._follow_up(message, asked, wrong, usage=reading.charged)
 
         # Logged before anything is filed, so there is a record of what was
         # said and a redelivered message cannot apply the same answer twice.
@@ -133,7 +194,6 @@ class Answers:
             usage=reading.charged,
         )
 
-        verdict = stored_verdict(asked)
         if verdict is None or verdict.expense is None:
             await self._say_in_group(
                 message, "I no longer have what I read off that photo, so please send it again."
@@ -149,7 +209,12 @@ class Answers:
                 message, Action.IGNORED, f"{message.sender_label} says this is not an expense"
             )
 
-        if targeted is not None and asked.key == targeted.key:
+        # The latest word stands, and what it replaced is kept beside it on the
+        # row: what an earlier answer said, or what the row said before this
+        # correction withdrew it.
+        earlier = list(self._question_on(asked).answers)
+        if correcting:
+            assert targeted is not None
             if intent is Intent.AGREES:
                 await self._say_in_group(
                     message, f"That one is already filed as {targeted.detail}. Nothing changed."
@@ -158,19 +223,7 @@ class Answers:
                     message, Action.IGNORED, "agreement with a receipt that is already filed"
                 )
             trace.note("withdraw", "row withdrawn for a correction", receipt=targeted.message_id)
-            await self._withdraw(targeted)
-
-        receipt = message_from(asked)
-
-        parts = reading.brief.parts
-        if intent is Intent.SPLITS_THE_EXPENSE and await self._lists_the_open_bills(
-            receipt, verdict, parts
-        ):
-            # "260k Restoware, 99k Toko 39, ..." names bills already in the
-            # books. That is "this pays these", not a division, and dividing it
-            # demands the parts equal the receipt to the rupiah, which bills
-            # rounded up to the thousand never do.
-            intent = Intent.AGREES
+            earlier += await self._withdraw(targeted)
 
         if intent is Intent.SPLITS_THE_EXPENSE:
             return await self._split(message, asked, verdict, parts)
@@ -206,6 +259,8 @@ class Answers:
         # On the row itself, so that a corrected figure is obvious to anyone
         # reading the spreadsheet rather than only to anyone reading the log.
         comment = f"{message.sender_label}: {message.body}"
+        if earlier:
+            comment += f" (earlier: {'; '.join(earlier)})"
 
         resumed = None
         if intent is Intent.AGREES:
@@ -341,14 +396,39 @@ class Answers:
             return None
         return record
 
-    async def _withdraw(self, record: MessageRecord) -> None:
-        """Take one receipt's evidence back out of the books.
+    async def _parked_replied_to(
+        self, message: Message, asked_as: MessageRecord | None
+    ) -> MessageRecord | None:
+        """A parked receipt this message replies to, directly or by way of its question.
+
+        Parking stops the bot asking, not people answering: an answer that
+        comes after the owner was told is still the answer, and the receipt is
+        taken up again as if its question were open. The parked record kept the
+        reading, the plan and the question, so nothing has to be read again.
+        """
+        replied_to = message.reply_to_message
+        if replied_to is None:
+            return None
+        key = asked_as.key if asked_as is not None else (message.chat.id, replied_to.message_id)
+        try:
+            record = await self._log.latest_for(*key)
+        except Exception:
+            log.exception("could not look up message %s", key[1])
+            return None
+        if record is None or record.action is not Action.PARKED:
+            return None
+        trace.note("reopen", "a parked receipt is answered", receipt=record.message_id)
+        return record
+
+    async def _withdraw(self, record: MessageRecord) -> list[str]:
+        """Take one receipt's evidence back out of the books, returning what its rows said.
 
         A row may hold this receipt next to another one, and the fields they
         gave it are mixed together, so the row cannot be unpicked. It is deleted
         and the other receipts that backed it are filed again from their stored
         readings, which costs nothing and leaves each one alone in the books
-        until the corrected receipt is filed and matched afresh.
+        until the corrected receipt is filed and matched afresh. What each
+        deleted row held is returned, for the corrected row's comment.
         """
         assert self._expenses is not None
         url = telegram_message_url(record.chat_id, record.message_id)
@@ -358,6 +438,7 @@ class Answers:
             if url in (row.bill_photo_url, row.transfer_photo_url)
         ]
         others: list[MessageRecord] = []
+        was = [f"{row.amount_k_idr}k{f', {row.comment}' if row.comment else ''}" for row in rows]
         # Bottom first: deleting a sheet row moves the ones beneath it up.
         rows.sort(key=lambda row: row.row_number or 0, reverse=True)
         for row in rows:
@@ -378,6 +459,7 @@ class Answers:
                 other.photo_path,
                 confirmed=True,
             )
+        return was
 
     async def _record_at(self, url: str | None, chat_id: int) -> MessageRecord | None:
         """The log record for a message link, if it is in this chat."""
@@ -600,32 +682,82 @@ class Answers:
         cost come from the re-reading.
         """
         objection = result.classification.note
-        if await self._log.times_asked(asked.chat_id, asked.message_id) >= MAX_QUESTIONS:
-            kept = stored_verdict(asked)
-            return await self._park(
-                message_from(asked),
-                ClassificationResult(kept, result.usage) if kept is not None else result,
-                asked.photo_path,
-                objection,
-                asked.message_url,
-            )
-        question_message_id = await self._say_in_group(
+        return await self._follow_up(
             message,
+            asked,
             f"That still does not settle it: {objection} "
             "Reply with the total in IDR, or 'no' if it is not an expense.",
+            usage=result.usage,
+            why=objection,
+            answer_logged=True,
         )
+
+    async def _follow_up(
+        self,
+        message: Message,
+        asked: MessageRecord,
+        said: str,
+        usage: Usage | None = None,
+        why: str = "",
+        answer_logged: bool = False,
+        restate: bool = False,
+    ) -> Outcome:
+        """An answer that does not fill its question: ask once more, naming why, or park.
+
+        `restate` repeats what the question asked for after `said`, for when
+        `said` only says what was missing and not how to answer.
+
+        The follow-up is the receipt's next attempt, recorded as a question
+        like the first, with the same slot, the same plan, so the next "ok"
+        can still carry it out, and the answer that did not fit kept beside
+        them. A receipt asked about `MAX_QUESTIONS` times is parked instead.
+
+        The answer gets its own record unless it already has one, so that a
+        redelivered message is not taken for a second answer.
+        """
+        if not answer_logged:
+            await self._remember(
+                message,
+                Action.IGNORED,
+                f"did not fill the question about message {asked.message_id}: {said}",
+                question_message_id=asked.question_message_id,
+                usage=usage,
+            )
+        receipt = message_from(asked)
         kept = stored_verdict(asked)
-        if kept is not None and kept.expense is not None:
-            result = ClassificationResult(kept, result.usage)
+        result = (
+            ClassificationResult(kept, Usage(self._model_name(), 0, 0, 0, 0))
+            if kept is not None
+            else None
+        )
+        question = self._question_on(asked)
+        plan = stored_plan(asked)
+        times = await self._log.times_asked(asked.chat_id, asked.message_id)
+        if times >= MAX_QUESTIONS and result is not None:
+            return await self._park(
+                receipt,
+                result,
+                asked.photo_path,
+                why or said,
+                asked.message_url,
+                plan=plan,
+                question=question,
+            )
+        trace.note("follow_up", "asked once more", receipt=asked.message_id, attempt=times + 1)
+        text = f"{said}\n\n{question.expects}" if restate and question.expects else said
+        bubble = await self._say_in_group(message, text)
         return await self._remember(
-            message_from(asked),
+            receipt,
             Action.ASKED_HUMAN,
-            objection,
+            why or said,
             asked.photo_path,
             result=result,
-            question_message_id=question_message_id,
-            # Still what a yes would do, so the next "ok" can carry it out.
-            plan=stored_plan(asked),
+            message_url=asked.message_url,
+            question_message_id=bubble,
+            plan=plan,
+            question=question.follow_up(
+                self._now(), f"{message.sender_label}: {message.body}", times + 1
+            ),
         )
 
     async def _create_regardless(
@@ -682,10 +814,14 @@ class Answers:
         return settled
 
     async def _open_questions(self) -> list[MessageRecord]:
-        """Photos handed to a person lately and not resolved since."""
-        since = datetime.now(UTC) - QUESTION_MEMORY
+        """Photos handed to a person and not resolved since, however long ago.
+
+        A question is never let go by the clock alone: it is reminded and then
+        parked (see `chasing.py`), so whatever is still open here is still
+        being waited for.
+        """
         try:
-            return await self._log.open_questions(since)
+            return await self._log.open_questions()
         except Exception:
             log.exception("could not read back the open questions")
             return []
@@ -698,5 +834,9 @@ class Answers:
         what makes the question answerable: the shortfall on the transfer and
         the unreadable bill are almost always the same missing number.
         """
-        pending = await self._open_questions()
-        return [record for record in pending if record.key != (message.chat.id, message.message_id)]
+        since = self._now() - QUESTION_MEMORY
+        return [
+            record
+            for record in await self._open_questions()
+            if record.key != (message.chat.id, message.message_id) and asked_at(record) >= since
+        ]
