@@ -26,6 +26,15 @@ if TYPE_CHECKING:
 # may be that far from what it really cost.
 ROUNDING_IDR_PER_PART = 1_000
 
+# How a reading says it could not tell what was bought. Such a description says
+# less than the transfer's "oat milk" it would replace.
+_HEDGES = ("unidentified", "unknown", "unclear", "unspecified", "illegible", "unreadable")
+
+
+def says_what_was_bought(description: str) -> bool:
+    text = description.casefold()
+    return bool(text.strip()) and not any(hedge in text for hedge in _HEDGES)
+
 
 @dataclass(frozen=True)
 class Share:
@@ -188,7 +197,8 @@ def merge_evidence(
     differ, as they do when one transfer settles two bills.
 
     `stated_on` is a date typed beside the arriving document, which dates the
-    row in place of the transfer's own. Neither displaces a date already typed.
+    row in place of the transfer's own, whichever of the two arrives second.
+    Neither displaces a date already typed.
     """
     updates: dict[str, object] = {}
     arriving = evidence_for(document_type)
@@ -202,10 +212,16 @@ def merge_evidence(
     if arriving.bill and not existing.bill_sent:
         updates["bill_sent"] = True
         updates["bill_photo_url"] = message_url or existing.bill_photo_url
-        # The bill is the better authority on what was bought, so a detail it
-        # supplies fills a gap the transfer could not.
+        # The bill is the better authority on what was bought: its itemised
+        # "strawberries and watermelon" over the transfer's "fruits", and a
+        # detail it supplies fills a gap the transfer could not.
+        if says_what_was_bought(incoming.description):
+            updates["description"] = incoming.description
         if existing.category_3 is None and incoming.category_3 is not None:
             updates["category_3"] = incoming.category_3
+        if stated_on is not None and not is_dated_by_hand(existing.comment):
+            updates["expense_date"] = stated_on
+            updates["comment"] = _note(existing.comment, DATE_GIVEN_BY_HAND)
         # The row was created from a transfer, so its vendor is really whoever
         # received the money. A bill naming someone else makes that a
         # reimbursement, and the bill is the better authority on the vendor.

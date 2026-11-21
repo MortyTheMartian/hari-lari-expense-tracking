@@ -140,20 +140,11 @@ def caption_brief(mid: int) -> dict | None:
     }
 
 
-# Cases whose replay differs from the frozen sheet, and why. Each is reviewed in
-# uF1-corpus-diff, which decides whether the sheet or the current code is right;
-# until then they are announced as failing so that they neither hide nor cause
-# a new failure.
-KNOWN_FAILING: dict[str, str] = {
-    "bf-138-143": (
-        "uF1-corpus-diff: six bills of 1086k were settled by one transfer of the same total; "
-        "the current matching asks first ('nothing but the amounts links this transfer')"
-    ),
-    "bf-everything": (
-        "uF1-corpus-diff: replayed in one run, differences from the frozen sheet are not "
-        "yet reviewed (bf-138-143 above among them)"
-    ),
-}
+# Cases whose replay differs from the frozen sheet, and why, until it is decided
+# whether the sheet or the current code is right. Announced as failing so that
+# they neither hide nor cause a new failure. `scripts/corpus_diff.py` is how a
+# difference is found, including the columns a case does not check.
+KNOWN_FAILING: dict[str, str] = {}
 
 # One transfer of 7,000,000 for two kinds of wages, held on the classifier's
 # `covers_several` flag when the backfill ran and divided on the answer. Its

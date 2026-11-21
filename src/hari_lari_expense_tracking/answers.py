@@ -105,7 +105,7 @@ class Answers:
             return stale
         if not questions:
             return await self._loose_follow_up(message) or await self._nothing_waiting(
-                message, reading
+                message, reading, heard.set_aside
             )
 
         asked, intent, amount = self._understand(message, heard)
@@ -590,7 +590,9 @@ class Answers:
             question_message_id=asked.question_message_id,
         )
 
-    async def _nothing_waiting(self, message: Message, reading: Reading) -> Outcome | None:
+    async def _nothing_waiting(
+        self, message: Message, reading: Reading, set_aside: tuple[MessageRecord, ...] = ()
+    ) -> Outcome | None:
         """Someone answering when there is nothing left to answer.
 
         Staying silent here reads as agreement: the answer looks sent, and
@@ -600,20 +602,29 @@ class Answers:
         bot was being spoken to is taken for it, because most of what goes
         through a working group chat is not for the bot and replying to all of
         it would be worse than silence.
+
+        `set_aside` are questions still open but asked too far back for text
+        that replies to nothing, which is then asked to reply to the one meant.
         """
         if reading.read_by is not ReadBy.MODEL or not reading.brief.is_an_answer:
             return None
-        await self._say_in_group(
-            message,
-            "I have no question open, so I could not use that. If it was about a photo, "
-            "send the photo again and I will ask about it.",
-        )
-        return await self._remember(
-            message,
-            Action.IGNORED,
-            f"nothing was waiting to answer {message.body!r}",
-            usage=reading.charged,
-        )
+        if set_aside:
+            about = ", ".join(str(question.message_id) for question in set_aside)
+            await self._say_in_group(
+                message,
+                "I did not use that, because it is not a reply to anything and the "
+                f"questions I still have open were asked a while ago (about message {about}). "
+                "Reply directly to the question you mean (long-press it, then Reply).",
+            )
+            detail = f"not a reply, and the open questions ({about}) were out of view"
+        else:
+            await self._say_in_group(
+                message,
+                "I have no question open, so I could not use that. If it was about a photo, "
+                "send the photo again and I will ask about it.",
+            )
+            detail = f"nothing was waiting to answer {message.body!r}"
+        return await self._remember(message, Action.IGNORED, detail, usage=reading.charged)
 
     async def _not_understood(self, message: Message, reading: Reading) -> Outcome:
         """Say what is still missing, so the next answer can settle it."""

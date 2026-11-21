@@ -42,6 +42,12 @@ log = logging.getLogger(__name__)
 # a batch sent one photo at a time with the bot's questions in between.
 RECENT_MESSAGES = 8
 
+# How many of the people's messages back a question stays in view for text that
+# replies to nothing. "This is a separate expense" typed after four more photos
+# is about one of them, not about the transfer asked about before them, and
+# taking it for the one open question once filed a 1,086 k payment on its own.
+IN_VIEW = 4
+
 _REPLIED_TO = re.compile(r"reply to (\d+)")
 
 
@@ -57,6 +63,8 @@ class Heard:
     hinted: MessageRecord | None
     # The receipt behind a question bubble the message replies to, open or settled.
     asked_as: MessageRecord | None
+    # Questions still open but out of view of text that replies to nothing.
+    set_aside: tuple[MessageRecord, ...] = ()
 
     @property
     def brief(self) -> Brief:
@@ -146,6 +154,29 @@ def describe_question(question: MessageRecord) -> OpenQuestion:
     )
 
 
+def in_view(
+    questions: list[MessageRecord], history: list[MessageRecord]
+) -> tuple[list[MessageRecord], list[MessageRecord]]:
+    """The questions a message that replies to nothing can be about, and the rest.
+
+    In view means the receipt, or something the bot said about it (the question
+    or its reminder), is among the last `IN_VIEW` messages the people sent,
+    counted in the log's own order so the bot's replies do not use up the reach.
+    """
+    seen: set[int] = set()
+    people = 0
+    for record in reversed(history):
+        if record.action is Action.BOT_SAID:
+            seen |= {int(found) for found in _REPLIED_TO.findall(record.detail)}
+            continue
+        if people == IN_VIEW:
+            break
+        people += 1
+        seen.add(record.message_id)
+    near = [question for question in questions if question.message_id in seen]
+    return near, [question for question in questions if question.message_id not in seen]
+
+
 def _clip(text: str, width: int) -> str:
     one_line = " ".join(text.split())
     return one_line if len(one_line) <= width else one_line[: width - 1] + "…"
@@ -172,8 +203,18 @@ class Listening:
             return None
         has_photo = message.largest_photo is not None
         questions = await self._open_questions()
+        history = await self._history(message)
         targeted = hinted = asked_as = None
-        if not has_photo:
+        set_aside: list[MessageRecord] = []
+        if not has_photo and message.reply_to_message is None:
+            questions, set_aside = in_view(questions, history)
+            if set_aside:
+                trace.note(
+                    "out_of_view",
+                    "not a reply, so older questions set aside",
+                    questions=[question.message_id for question in set_aside],
+                )
+        elif not has_photo:
             # A photo is a new document whatever it replies to, so only typed
             # text can be pointing at a receipt to answer or correct it.
             targeted = await self._filed_receipt_replied_to(message, questions)
@@ -185,10 +226,10 @@ class Listening:
                 questions = [reopened, *questions]
             hinted = await self._question_replied_to(message, questions, asked_as)
 
-        conversation = await self._conversation(message, questions, targeted, asked_as)
+        conversation = await self._conversation(message, history, questions, targeted, asked_as)
         reading = await self._read(message, conversation, questions, hinted)
         trace.brief(reading.for_trace())
-        return Heard(reading, questions, targeted, hinted, asked_as)
+        return Heard(reading, questions, targeted, hinted, asked_as, tuple(set_aside))
 
     async def _read(
         self,
@@ -218,21 +259,24 @@ class Listening:
             )
         return await self._understander(conversation)
 
-    async def _conversation(
-        self,
-        message: Message,
-        questions: list[MessageRecord],
-        targeted: MessageRecord | None,
-        asked_as: MessageRecord | None,
-    ) -> Conversation:
+    async def _history(self, message: Message) -> list[MessageRecord]:
+        """The last few messages before this one, the bot's own included, oldest first."""
         try:
             history = await self._log.recent(message.chat.id, RECENT_MESSAGES + 1)
         except Exception:
             log.exception("could not read back the recent messages")
-            history = []
+            return []
         history = [record for record in history if record.message_id != message.message_id]
-        history = history[-RECENT_MESSAGES:]
+        return history[-RECENT_MESSAGES:]
 
+    async def _conversation(
+        self,
+        message: Message,
+        history: list[MessageRecord],
+        questions: list[MessageRecord],
+        targeted: MessageRecord | None,
+        asked_as: MessageRecord | None,
+    ) -> Conversation:
         known = {question.message_id for question in questions}
         known |= {record.message_id for record in history}
         known |= {

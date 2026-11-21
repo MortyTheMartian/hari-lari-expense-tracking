@@ -38,6 +38,9 @@ from .conftest import (
     make_result,
 )
 
+# Before `_no_adjacency` switches it off for every test here.
+SENT_TOGETHER = matching.ADJACENT_MESSAGES
+
 
 def build(telegram, settings, stores, classifier, understander=None) -> ExpensePipeline:
     messages, expenses = stores
@@ -282,15 +285,19 @@ async def test_a_total_typed_under_the_transfer_still_corrects_the_bill(telegram
     closed_cleanly(settings)
 
 
-async def test_a_sentence_reclassifies_the_whole_expense(telegram, settings, stores):
+async def test_a_sentence_reclassifies_the_whole_expense(telegram, settings, stores, monkeypatch):
     """The reply that was discarded, verbatim, from the group.
 
     It names the shop and what was bought as well as the total, and the
     reading that prompted the question had all three wrong, so the photo goes
     back to the model with the sentence beside it rather than the figure being
     patched into a row that still says Unknown.
+
+    Recategorised, the knife shares nothing with the transfer, so the batch is
+    settled because the five were sent just before it, as they were that night.
     """
     pipeline, _, under_the_transfer = await the_batch_of_five(telegram, settings, stores)
+    monkeypatch.setattr(matching, "ADJACENT_MESSAGES", SENT_TOGETHER)
     pipeline._classify = reread = FakeClassifier(
         make_result(
             document_type=DocumentType.BILL,
@@ -617,6 +624,39 @@ async def test_an_answer_typed_plainly_in_the_group_still_lands(telegram, settin
 
     assert outcome.action is Action.ENRICHED_EXPENSE
     merged_into_one(settings)
+
+
+async def test_plain_text_after_more_photos_is_not_taken_for_the_older_question(
+    telegram, settings, stores
+):
+    """Messages 143 to 151 of the backfill, replayed without the questions in between.
+
+    "This is a separate expense" was about the photo just sent, but the only
+    open question was about a 1,086 k transfer four photos earlier, and taking
+    it for that filed the transfer as a row of its own.
+    """
+    pipeline = await asked_whether_two_are_one(
+        telegram,
+        settings,
+        stores,
+        FakeUnderstander(make_brief(intent=Intent.ITS_OWN_EXPENSE, about=2)),
+    )
+    for message_id, amount in zip(range(10, 14), (61_000, 72_000, 83_000, 94_000), strict=True):
+        pipeline._classify = FakeClassifier(
+            make_result(
+                document_type=DocumentType.BILL,
+                expense=make_expense(
+                    amount=amount, recipient=f"Shop {amount}", transfer_txn_id=None
+                ),
+            )
+        )
+        await send(pipeline, message_id=message_id, with_photo=True)
+
+    outcome = await send(pipeline, message_id=14, text="This is a separate expense")
+
+    assert outcome.action is Action.IGNORED
+    assert len(rows(settings)) == 5, "the transfer was not filed on its own"
+    assert "asked a while ago" in telegram.texts_to(GROUP_CHAT_ID)[-1]
 
 
 async def test_a_sentence_after_a_cold_start_still_reads_the_photo(telegram, settings, stores):

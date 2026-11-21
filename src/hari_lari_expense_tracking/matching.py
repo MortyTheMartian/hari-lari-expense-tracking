@@ -17,7 +17,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from enum import StrEnum
-from itertools import combinations
+from itertools import combinations, pairwise
 
 from .categories import _SHARED, Category2
 from .recipients import RecipientBook
@@ -185,6 +185,33 @@ def _linked(
     if category_2 == bill.category_2 and category_2 not in _SHARED:
         return True
     return bool(_words(description) & _words(f"{bill.description} {bill.vendor}"))
+
+
+def _sent_just_before(
+    bills: Sequence[ExpenseRecord],
+    unpaid: Sequence[ExpenseRecord],
+    message_number: int | None,
+) -> bool:
+    """Whether these bills are the unbroken run of unpaid bills sent right before a transfer.
+
+    The newest within adjacent reach of the transfer, each within adjacent reach
+    of the next, and no unpaid bill in between left out: a run that skips one
+    is a subset that happens to add up, not the batch that was sent.
+    """
+    if message_number is None:
+        return False
+    sent = sorted(latest_message(bill) for bill in bills)
+    if not sent[0] or sent[-1] >= message_number:
+        return False
+    if any(
+        later - earlier > ADJACENT_MESSAGES for earlier, later in pairwise([*sent, message_number])
+    ):
+        return False
+    chosen = {bill.expense_id for bill in bills}
+    return not any(
+        bill.expense_id not in chosen and sent[0] <= latest_message(bill) < message_number
+        for bill in unpaid
+    )
 
 
 def _has_exact_transfer(
@@ -561,7 +588,9 @@ def _recent_decision(
         return _one_of_the_recent(related, False, message_number, incoming_date, missing)
 
     if document_type is DocumentType.TRANSFER_RECEIPT:
-        return _match_several_bills(incoming_k, recent, incoming, recipients, existing)
+        return _match_several_bills(
+            incoming_k, recent, incoming, recipients, existing, message_number
+        )
     return None
 
 
@@ -674,6 +703,7 @@ def _match_several_bills(
     incoming: ExtractedExpense,
     recipients: RecipientBook,
     everything: Sequence[ExpenseRecord],
+    message_number: int | None = None,
 ) -> Match | None:
     """One transfer reimbursing a batch of bills at once.
 
@@ -683,12 +713,27 @@ def _match_several_bills(
 
     So a combination is looked for. Coincidental sums are likelier than
     coincidental single amounts, which is why nothing is settled unless exactly
-    one combination fits.
+    one combination fits, and it is either the run of bills sent just before
+    the transfer or linked to it bill by bill.
     """
     unpaid = [bill for bill in _unpaid(nearby) if not _has_exact_transfer(bill, everything)]
     fits = _combinations_summing_to(incoming_k, unpaid)
     if not fits:
         return None
+
+    # The batch-sized version of a bill and its transfer sent one after the
+    # other: six marketplace orders and then the one payment for them share no
+    # payee, category or word, and the run adding up is what links them.
+    runs = [fit for fit in fits if _sent_just_before(fit, unpaid, message_number)]
+    if len(runs) == 1:
+        return Match(
+            MatchKind.SETTLE_MANY,
+            f"settles {len(runs[0])} unpaid bills totalling {incoming_k} k IDR, sent just "
+            "before it: " + ", ".join(c.expense_id for c in runs[0]),
+            candidates=list(runs[0]),
+            adjacent=True,
+        )
+
     if len(fits) > 1:
         return Match(
             MatchKind.ASK,
@@ -712,15 +757,12 @@ def _match_several_bills(
             recipients=recipients,
         )
     ]
-    # A pair whose sum is close is easily a coincidence, so both must be linked.
-    # Three or more landing within the slack is far less likely by chance, and a
-    # bill that was misread or recategorised should not sink a batch of five, so
-    # one link anywhere in it is enough.
-    if len(chosen) <= SMALL_COMBINATION:
-        unlinked_blocks = bool(unlinked)
-    else:
-        unlinked_blocks = len(unlinked) == len(chosen)
-    if unlinked_blocks:
+    # Not sent together, so every bill needs its own link. Unpaid bills linger
+    # (paid in cash, or still awaiting their transfer), and among a dozen of
+    # them some three add up to almost any transfer: a 465 k transfer for beer
+    # once settled a crepe maker, first-aid supplies and a notebook, on the
+    # strength of one shared category.
+    if unlinked:
         # Amounts alone are a coincidence waiting to happen, and settling writes
         # the transfer's payee onto every bill.
         return Match(

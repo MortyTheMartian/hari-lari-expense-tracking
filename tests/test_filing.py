@@ -302,6 +302,46 @@ async def test_a_date_typed_beside_the_transfer_dates_the_row(telegram, settings
     assert is_dated_by_hand(row.comment)
 
 
+async def test_a_bill_sent_after_its_transfer_brings_its_typed_date_and_what_was_bought(
+    telegram, settings, expenses
+):
+    """Messages 268 and 269: "Fruits", then "143k, 9 Nov, Bill for fruits transfer"."""
+    transfer = result_for(
+        DocumentType.TRANSFER_RECEIPT, document_date=days_ago(0), description="fruits"
+    )
+    pipeline = build(telegram, settings, FakeClassifier(transfer), expenses)
+    await send(pipeline, message_id=100)
+
+    pipeline._classify = FakeClassifier(
+        result_for(DocumentType.BILL, document_date=None, description="strawberries and watermelon")
+    )
+    second = await send(pipeline, message_id=101, caption=typed(2))
+
+    assert second.action is Action.ENRICHED_EXPENSE
+    [row] = await expenses.load_expenses()
+    assert row.expense_date.isoformat() == days_ago(2)
+    assert is_dated_by_hand(row.comment), "so a later document cannot move it either"
+    assert row.description == "strawberries and watermelon"
+
+
+async def test_a_bill_that_cannot_say_what_was_bought_keeps_the_transfers_description(
+    telegram, settings, expenses
+):
+    """Messages 156 and 157: a transfer for oat milk, then an Alfamart till roll."""
+    transfer = result_for(DocumentType.TRANSFER_RECEIPT, description="oat milk")
+    pipeline = build(telegram, settings, FakeClassifier(transfer), expenses)
+    await send(pipeline, message_id=100)
+
+    pipeline._classify = FakeClassifier(
+        result_for(DocumentType.BILL, description="unidentified retail item")
+    )
+    await send(pipeline, message_id=101)
+
+    [row] = await expenses.load_expenses()
+    assert row.bill_sent
+    assert row.description == "oat milk"
+
+
 async def test_a_bill_sent_late_is_matched_on_the_day_typed_beside_it(telegram, settings, expenses):
     """The backfill: a receipt re-sent a fortnight on, captioned with its real day.
 

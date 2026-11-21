@@ -11,7 +11,7 @@ import pytest
 
 from hari_lari_expense_tracking.matching import MatchKind, find_match
 from hari_lari_expense_tracking.recipients import RecipientBook
-from hari_lari_expense_tracking.schema import DocumentType
+from hari_lari_expense_tracking.schema import Category1, Category2, DocumentType
 
 from .conftest import make_expense
 from .test_matching import record
@@ -268,3 +268,108 @@ def test_a_batch_of_ten_bills_settles(recipients):
 
     assert result.kind is MatchKind.SETTLE_MANY
     assert len(result.candidates) == 10
+
+
+# Six marketplace orders photographed on 11 November 2026, messages 138 to 141,
+# and the one Shopee payment for them at 143. Nothing but the run links them:
+# every order is a different shop and kind, and the payment says only "Shopee".
+SHOPEE_ORDERS = [
+    (138, 437, Category1.OPERATIONS, Category2.SUPPLIES, "paper food bags"),
+    (138, 90, Category1.CONSTRUCTION, Category2.SPACE_FIT_OUT, "acrylic door signs"),
+    (139, 110, Category1.OPERATIONS, Category2.TOOLS_EQUIPMENT, "crepe maker"),
+    (140, 302, Category1.OPERATIONS, Category2.SUPPLIES, "first-aid supplies"),
+    (141, 53, Category1.OPERATIONS, Category2.OFFICE_ADMIN, "notebook"),
+    (141, 96, Category1.OPERATIONS, Category2.STAFF_EXPENSES, "coconut shampoo"),
+]
+
+
+def sent_bills(orders=SHOPEE_ORDERS):
+    return [
+        record(
+            f"exp_20261111_order{n}",
+            amount_k_idr=amount,
+            vendor=f"Shop {n}",
+            expense_date=date(2026, 11, 11),
+            bill_sent=True,
+        ).model_copy(
+            update={
+                "category_1": category_1,
+                "category_2": category_2,
+                "description": what,
+                "bill_photo_url": f"https://t.me/c/7654321098/{message}",
+            }
+        )
+        for n, (message, amount, category_1, category_2, what) in enumerate(orders, start=1)
+    ]
+
+
+def shopee_payment(amount_k: int = 1_086):
+    return transfer_of(
+        amount_k,
+        category_1=Category1.OTHER,
+        category_2=Category2.UNCATEGORISED,
+        description="Shopee payment",
+        recipient="Moritz Vetter",
+        document_date="2026-11-01",
+    )
+
+
+def sent_after(incoming, existing, recipients, message_number: int):
+    return find_match(
+        incoming,
+        DocumentType.TRANSFER_RECEIPT,
+        existing,
+        recipients,
+        received_on=date(2026, 11, 11),
+        message_number=message_number,
+    )
+
+
+def test_the_run_of_bills_sent_just_before_a_transfer_settles_with_nothing_else_in_common(
+    recipients,
+):
+    existing = sent_bills()
+
+    result = sent_after(shopee_payment(), existing, recipients, message_number=143)
+
+    assert result.kind is MatchKind.SETTLE_MANY
+    assert {c.expense_id for c in result.candidates} == {c.expense_id for c in existing}
+
+
+def test_the_same_bills_further_back_are_a_question(recipients):
+    """Out of adjacent reach of the newest order, the run is just amounts adding up."""
+    result = sent_after(shopee_payment(), sent_bills(), recipients, message_number=150)
+
+    assert result.kind is MatchKind.ASK
+    assert result.settles_together
+
+
+def test_a_run_that_skips_an_unpaid_bill_is_not_the_batch_that_was_sent(recipients):
+    """138 to 141 add up only if the 999 k bill at 140 is left out, so they were not sent as one."""
+    orders = [*SHOPEE_ORDERS[:3], (140, 999, Category1.OTHER, Category2.UNCATEGORISED, "x")]
+    existing = sent_bills([*orders, *SHOPEE_ORDERS[3:]])
+
+    result = sent_after(shopee_payment(), existing, recipients, message_number=143)
+
+    assert result.kind is MatchKind.ASK
+
+
+def test_older_unpaid_bills_that_happen_to_add_up_are_not_settled_on_one_link(recipients):
+    """A 465 k transfer for beer once settled a crepe maker, first aid and a notebook.
+
+    They were among the unpaid bills a few days earlier, and their sum fit; the
+    one shared category was all that linked any of them.
+    """
+    existing = sent_bills()
+    beer = transfer_of(
+        465,
+        category_1=Category1.OPERATIONS,
+        category_2=Category2.SUPPLIES,
+        description="beer",
+        recipient="NI PUTU SAMPLE",
+        document_date="2026-11-07",
+    )
+
+    result = sent_after(beer, existing, recipients, message_number=250)
+
+    assert result.kind is not MatchKind.SETTLE_MANY
