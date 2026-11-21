@@ -2,6 +2,7 @@
 
 import logging
 
+from . import trace
 from .classifier import ClassificationResult
 from .matching import Match
 from .outcome import Outcome, evidence_held
@@ -12,10 +13,16 @@ from .schema import (
     Classification,
     DocumentType,
 )
+from .sheets import telegram_message_url
 from .store import MessageRecord
 from .telegram import Message, Update
 
 log = logging.getLogger(__name__)
+
+# Questions put to the group about one receipt before it is parked. A receipt
+# that two questions could not settle is not settled by a third, and a bot that
+# keeps asking is worse than one that stops and says so.
+MAX_QUESTIONS = 2
 
 
 def _what_to_reply(verdict: Classification, match: Match | None = None) -> str:
@@ -37,8 +44,8 @@ def _what_to_reply(verdict: Classification, match: Match | None = None) -> str:
         )
     if verdict.more_expenses:
         return (
-            f"Reply 'ok' to file all {len(verdict.expenses)} orders as read, or say which "
-            "order is wrong and what its total is."
+            f"Reply 'ok' to file all {len(verdict.expenses)} bills as read, or say which "
+            "bill is wrong and what its total is."
         )
     if match is not None and match.missing_k is not None:
         return (
@@ -77,8 +84,11 @@ class Reporting:
         match: Match | None = None,
         message_url: str | None = None,
     ) -> Outcome:
+        if await self._log.times_asked(message.chat.id, message.message_id) >= MAX_QUESTIONS:
+            return await self._park(message, result, photo_path, why, message_url)
         pending = await self._recent_questions(message)
         text = self._question(message, result, why, match, pending)
+        trace.note("ask", "asked the group", why=why, also_waiting=len(pending))
 
         # Asked in the group, as a reply to the receipt itself. The photos are
         # here, so this is where the question can actually be looked at and
@@ -93,6 +103,46 @@ class Reporting:
             result=result,
             message_url=message_url,
             question_message_id=question_message_id,
+        )
+
+    async def _park(
+        self,
+        message: Message,
+        result: ClassificationResult,
+        photo_path: str | None,
+        why: str,
+        message_url: str | None = None,
+    ) -> Outcome:
+        """Stop asking about a receipt, and tell the owner it needs a person.
+
+        Parked is not open: the log's newest word on the receipt is no longer a
+        question, so no answer replays it and no gate asks about it again. The
+        group is told so that the silence is not mistaken for agreement, and the
+        owner gets everything needed to file it by hand.
+        """
+        verdict = result.classification
+        trace.note("park", "asked twice already", why=why)
+        await self._say_in_group(
+            message,
+            f"I have asked about this {MAX_QUESTIONS} times and still cannot settle it, so I "
+            "am leaving it out of the books for now and have told the owner.",
+        )
+        link = message_url or telegram_message_url(message.chat.id, message.message_id)
+        await self._tell_owner(
+            f"Parked after {MAX_QUESTIONS} questions, nothing filed: message "
+            f"{message.message_id} from {message.sender_label or 'someone'}.\n\n"
+            f"Still undecided: {why}\n"
+            f"What I saw: {verdict.note}\n"
+            f"The sender wrote: {message.body or '(no caption)'}\n"
+            f"{link}"
+        )
+        return await self._remember(
+            message,
+            Action.PARKED,
+            f"parked after {MAX_QUESTIONS} questions: {why}",
+            photo_path,
+            result=result,
+            message_url=message_url,
         )
 
     async def _say_in_group(self, message: Message, text: str) -> int | None:
@@ -110,7 +160,32 @@ class Reporting:
                 f"it never saw this reply: {text}"
             )
             return None
+        await self._record_bot_said(message, text, sent)
         return sent.message_id
+
+    async def _record_bot_said(self, replied_to: Message, text: str, sent: Message) -> None:
+        """Put the bot's own words in the log, beside the messages they answered.
+
+        Without this the log holds only what people said, so a question asked
+        three times looks like one question and nothing can show which wording
+        an answer was given to. The record is keyed by the bot's own message id,
+        so it never collides with a receipt, and `detail` names the message it
+        replied to. A failure to write it must not undo the reply already sent.
+        """
+        try:
+            await self._log.record(
+                MessageRecord(
+                    chat_id=replied_to.chat.id,
+                    message_id=sent.message_id,
+                    message_date=sent.date,
+                    sender="bot",
+                    body=text,
+                    action=Action.BOT_SAID,
+                    detail=f"reply to {replied_to.message_id}",
+                )
+            )
+        except Exception:
+            log.exception("could not log what the bot said in reply to %s", replied_to.message_id)
 
     async def _tell_owner(self, text: str) -> None:
         """A quiet copy for the owner, who asked to be told what was answered."""
@@ -157,7 +232,7 @@ class Reporting:
             f"What I saw: {verdict.note}",
         ]
         if verdict.more_expenses:
-            lines += ["", f"{len(verdict.expenses)} seller orders on this photo:"]
+            lines += ["", f"{len(verdict.expenses)} bills on this photo:"]
             for order in verdict.expenses:
                 lines.append(
                     f"  {order.amount:,.0f} {order.currency.value}  "
@@ -207,6 +282,7 @@ class Reporting:
         photo = message.largest_photo
         if result is not None:
             usage = result.usage
+        decisions = trace.current()
         await self._log.record(
             MessageRecord(
                 question_message_id=question_message_id,
@@ -225,6 +301,7 @@ class Reporting:
                 kind=verdict.kind.value if verdict else "",
                 confidence=verdict.confidence if verdict else 0.0,
                 classification=verdict.model_dump(mode="json") if verdict else None,
+                trace=decisions.snapshot(action.value, detail) if decisions else None,
                 model=usage.model if usage else "",
                 input_tokens=usage.input_tokens if usage else 0,
                 cached_input_tokens=usage.cached_input_tokens if usage else 0,

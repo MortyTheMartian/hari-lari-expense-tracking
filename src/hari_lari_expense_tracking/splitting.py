@@ -2,6 +2,7 @@
 
 import logging
 
+from . import trace
 from .answers import answer_notice
 from .classifier import ClassificationResult
 from .expenses import (
@@ -50,6 +51,13 @@ class Splitting:
         total = expense.amount_idr
         parts = self._last_interpretation.understanding.parts if self._last_interpretation else []
         shares, complaint = divide(total, parts) if total is not None else ([], "")
+        trace.note(
+            "split",
+            "refused" if complaint or not shares else "divided",
+            total=total,
+            shares=[share.amount_idr for share in shares],
+            complaint=complaint,
+        )
         if complaint or not shares:
             await self._say_in_group(
                 message, complaint or "I could not work out how to divide that one."

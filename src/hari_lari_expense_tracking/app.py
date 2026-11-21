@@ -1,7 +1,9 @@
 """The webhook, which is how Telegram reaches this service in production."""
 
 import hmac
+import json
 import logging
+import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -20,7 +22,50 @@ WEBHOOK_PATH = "/telegram/webhook"
 SECRET_HEADER = "x-telegram-bot-api-secret-token"
 
 
+class JsonFormatter(logging.Formatter):
+    """One JSON object per line, in the shape Cloud Logging understands.
+
+    Cloud Run captures stdout and parses a line that is JSON into a structured
+    entry: `severity` becomes the entry's level and `message` its text, so an
+    alert on ERROR and a filter on a single message both work. Plain text
+    arrives as an undifferentiated INFO blob, which is how the pipeline's
+    decisions were invisible in production.
+    """
+
+    def format(self, record: logging.LogRecord) -> str:
+        entry: dict[str, object] = {
+            "severity": record.levelname,
+            "message": record.getMessage(),
+            "logger": record.name,
+            "time": self.formatTime(record, "%Y-%m-%dT%H:%M:%S%z"),
+        }
+        if record.exc_info:
+            entry["exception"] = self.formatException(record.exc_info)
+        return json.dumps(entry, ensure_ascii=False, default=str)
+
+
+# Libraries that log request URLs at INFO. The Telegram bot token is part of
+# every Telegram URL, so these stay quiet whatever the root level is.
+_QUIET_LOGGERS = ("httpx", "httpcore", "urllib3", "google.auth", "google.auth.transport")
+
+
+def configure_logging(level: int = logging.INFO) -> None:
+    """INFO and above, as JSON on stdout. Safe to call more than once."""
+    root = logging.getLogger()
+    root.setLevel(level)
+    for handler in list(root.handlers):
+        if getattr(handler, "_expense_bot_json", False):
+            root.removeHandler(handler)
+    handler = logging.StreamHandler(sys.stdout)
+    handler.setFormatter(JsonFormatter())
+    handler._expense_bot_json = True  # type: ignore[attr-defined]
+    root.addHandler(handler)
+    for name in _QUIET_LOGGERS:
+        logging.getLogger(name).setLevel(logging.WARNING)
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
+    configure_logging()
     resolved = settings or get_settings()
 
     # Without a secret the check on the webhook is skipped and anyone who finds

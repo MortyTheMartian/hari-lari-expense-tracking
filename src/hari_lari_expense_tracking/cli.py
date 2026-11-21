@@ -385,6 +385,51 @@ async def _audit(settings: Settings, local: bool) -> int:
     return 0
 
 
+async def _replay(targets: list[str], live: bool, quiet: bool, corpus: str) -> int:
+    """Play recorded conversations through the pipeline offline and check them.
+
+    Nothing is written and nothing is sent: the books and the log are in
+    memory and Telegram is a stand-in. Exits 1 if any case fails that was not
+    announced as failing, so it can gate a change.
+    """
+    from . import replay
+
+    try:
+        paths = replay.find_cases(targets, Path(corpus))
+    except FileNotFoundError as error:
+        print(error)
+        return 1
+    if not paths:
+        print(f"No cases in {corpus}/. See the top of replay.py for the file format.")
+        return 1
+
+    live_settings = get_settings() if live else None
+    tally: dict[str, int] = {}
+    cost = 0.0
+    for path in paths:
+        try:
+            case = replay.load_case(path)
+        except Exception as error:  # noqa: BLE001 - one broken file must not hide the rest
+            print(f"{path}: cannot read the case: {error}")
+            tally["FAIL"] = tally.get("FAIL", 0) + 1
+            continue
+        result = await replay.run_case(case, live_settings=live_settings)
+        problems = replay.check(result)
+        status = replay.verdict(case, problems)
+        tally[status] = tally.get(status, 0) + 1
+        cost += result.cost_usd
+        print(replay.report(result, problems, verbose=not quiet))
+        note = f"  (expected to fail until {case.known_failing})" if case.known_failing else ""
+        print(f"=> {status}{note}\n")
+
+    print(", ".join(f"{count} {name}" for name, count in sorted(tally.items())))
+    if live:
+        print(f"model cost ${cost:.5f}")
+    if tally.get("XPASS"):
+        print("XPASS: a case announced as failing now passes; remove its known_failing.")
+    return 1 if tally.get("FAIL") else 0
+
+
 def _clean(settings: Settings, apply: bool) -> int:
     """Tidy the categories and recipients the history was kept with.
 
@@ -522,12 +567,40 @@ def main(argv: list[str] | None = None) -> int:
         help="write the corrections back; without it only the review copy is made",
     )
 
+    replay_cases = commands.add_parser(
+        "replay", help="run recorded conversations through the pipeline offline and check them"
+    )
+    replay_cases.add_argument(
+        "cases", nargs="*", help="case files, directories, or names in corpus/ (default: all)"
+    )
+    replay_cases.add_argument(
+        "--live",
+        action="store_true",
+        help="have the real model read the real photos (costs money), not the recorded readings",
+    )
+    replay_cases.add_argument("--quiet", "-q", action="store_true", help="results only")
+    replay_cases.add_argument(
+        "--corpus", default="corpus", help="where bare case names are looked up"
+    )
+
     set_webhook = commands.add_parser("set-webhook", help="point Telegram at a deployed URL")
     set_webhook.add_argument("url", help="https://<host>/telegram/webhook")
     commands.add_parser("delete-webhook", help="stop webhook delivery, re-enable polling")
 
     args = parser.parse_args(argv)
     _configure_logging(args.verbose)
+    if args.command == "replay":
+        if not args.verbose:
+            # The pipeline logs every decision, and a replay prints its own report;
+            # a case that fails on purpose would otherwise bury it in tracebacks.
+            logging.disable(logging.CRITICAL)
+        try:
+            return asyncio.run(_replay(args.cases, args.live, args.quiet, args.corpus))
+        except KeyboardInterrupt:
+            print("\nStopped.")
+            return 0
+        finally:
+            logging.disable(logging.NOTSET)
     settings = get_settings()
 
     if args.command == "costs":

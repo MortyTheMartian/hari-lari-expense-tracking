@@ -106,12 +106,15 @@ def test_a_transfer_receipt_is_defined_as_our_own_bank_app():
         assert bank in text
 
 
-def test_several_bills_in_one_photo_are_to_be_totalled():
+def test_several_bills_in_one_photo_are_filed_one_row_each():
+    """Four bills in one photo were read as one 431,700 row and asked about three times."""
     text = flat()
 
-    assert "several separate bills" in text
-    assert "add up their totals" in text
-    assert "instead of returning a partial sum" in text
+    assert "several separate bills is several bills, never one sum" in text
+    assert "Never add the bills together" in text
+    assert "Paper bills laid side by side" in text
+    assert "rather than returning the others alone" in text
+    assert "add up their totals" not in text, "the old rule returned a sum"
 
 
 def test_background_paper_does_not_count_as_another_bill():

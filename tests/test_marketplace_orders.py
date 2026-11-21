@@ -204,7 +204,7 @@ async def test_a_doubtful_order_page_asks_about_the_whole_photo_and_files_nothin
     assert outcome.action is Action.ASKED_HUMAN
     assert await expenses.load_expenses() == []
     question = telegram.sent[-1][1]
-    assert "2 seller orders" in question
+    assert "2 bills on this photo" in question
     assert "Pusat Packaging Surabaya" in question and "Sedhana Life" in question
 
 

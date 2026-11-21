@@ -134,14 +134,37 @@ def test_a_column_added_on_the_end_is_filled_in_rather_than_refused(log):
     that adds a column from needing the log emptied by hand first.
     """
     workbook, tab = log
-    tab.rows[0] = MESSAGE_LOG_COLUMNS[:-3]
-    tab.append_row(["" for _ in MESSAGE_LOG_COLUMNS[:-3]])
+    tab.rows[0] = MESSAGE_LOG_COLUMNS[:-4]
+    tab.append_row(["" for _ in MESSAGE_LOG_COLUMNS[:-4]])
 
     assert workbook._refresh_log_headers() == [
-        f"{MESSAGE_LOG_TAB} (added {', '.join(MESSAGE_LOG_COLUMNS[-3:])})"
+        f"{MESSAGE_LOG_TAB} (added {', '.join(MESSAGE_LOG_COLUMNS[-4:])})"
     ]
-    assert MESSAGE_LOG_COLUMNS[-2:] == ["message_date", "file_id"], "both appended last"
+    assert MESSAGE_LOG_COLUMNS[-4:] == [
+        "photo_path",
+        "message_date",
+        "file_id",
+        "trace",
+    ], "each appended last, in the order it was added"
     assert tab.rows[0] == MESSAGE_LOG_COLUMNS
+
+
+def test_a_trace_is_stored_as_json_and_read_back_as_a_dict(log):
+    workbook, tab = log
+    trace = {"v": 1, "route": "photo", "steps": [{"step": "gate:confidence", "result": "ask"}]}
+    workbook._record(a_question_about_a_photo(trace=trace))
+
+    assert tab.rows[-1][MESSAGE_LOG_COLUMNS.index("trace")].startswith("{")
+    (read_back,) = workbook._read_log()
+    assert read_back.trace == trace
+
+
+def test_a_row_written_before_traces_existed_reads_back_without_one(log):
+    workbook, _ = log
+    workbook._record(a_question_about_a_photo())
+
+    (read_back,) = workbook._read_log()
+    assert read_back.trace is None
 
 
 def test_columns_rearranged_under_existing_rows_is_reported_not_guessed(log):

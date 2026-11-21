@@ -37,6 +37,7 @@ from .store import (
     latest_for,
     latest_open_questions,
     question_asked_as,
+    times_asked,
 )
 from .telegram import supports_permalinks
 
@@ -107,6 +108,9 @@ MESSAGE_LOG_COLUMNS = [
     # Telegram's handle on the photo, so it can be downloaded again when the
     # file at `photo_path` is gone. On the end for the same reason.
     "file_id",
+    # Why the pipeline did what it did, as JSON: the route, each check and how
+    # it came out. On the end for the same reason as `photo_path`.
+    "trace",
 ]
 
 _MESSAGE_ID_COLUMN = MESSAGE_LOG_COLUMNS.index("message_id") + 1
@@ -530,6 +534,7 @@ class SheetsWorkbook:
         for values in self._tab(MESSAGE_LOG_TAB).get_all_values()[1:]:
             row = dict(zip(MESSAGE_LOG_COLUMNS, values, strict=False))
             row["classification"] = self._decode_classification(row.get("classification"))
+            row["trace"] = self._decode_classification(row.get("trace"))
             # Blanks are what an unset number looks like in a cell, and they
             # are not what the model means by "absent".
             row = {key: value for key, value in row.items() if value != ""}
@@ -547,6 +552,9 @@ class SheetsWorkbook:
 
     def _latest_for(self, chat_id: int, message_id: int) -> MessageRecord | None:
         return latest_for(self._read_log(), chat_id, message_id)
+
+    def _times_asked(self, chat_id: int, message_id: int) -> int:
+        return times_asked(self._read_log(), chat_id, message_id)
 
 
 class SheetsExpenseStore:
@@ -592,6 +600,9 @@ class SheetsMessageLog:
 
     async def latest_for(self, chat_id: int, message_id: int) -> MessageRecord | None:
         return await asyncio.to_thread(self._workbook._latest_for, chat_id, message_id)
+
+    async def times_asked(self, chat_id: int, message_id: int) -> int:
+        return await asyncio.to_thread(self._workbook._times_asked, chat_id, message_id)
 
 
 def service_account_email(settings: Settings) -> str | None:

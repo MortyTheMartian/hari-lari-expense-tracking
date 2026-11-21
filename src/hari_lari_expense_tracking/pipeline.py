@@ -10,11 +10,14 @@ import asyncio
 import logging
 from datetime import date
 
+from . import trace
 from .answers import Answers
 from .classifier import ClassificationResult
 from .config import Settings
+from .documents import Documents
 from .expenses import (
     build_expense,
+    gap_note,
     merge_evidence,
     settle_with_early_transfer,
     settle_with_transfer,
@@ -32,7 +35,6 @@ from .matching import (
     recent_neighbours,
     resolve_by_answer,
 )
-from .orders import Orders
 from .outcome import Classifier, Outcome, evidence_held, message_from, stored_verdict
 from .pricing import Usage
 from .prompt import neighbour_context
@@ -54,7 +56,7 @@ from .telegram import Message, TelegramClient, Update
 log = logging.getLogger(__name__)
 
 
-class ExpensePipeline(Intake, Reporting, Answers, Splitting, Orders):
+class ExpensePipeline(Intake, Reporting, Answers, Splitting, Documents):
     """One message at a time, from the webhook to a row, a question or nothing."""
 
     def __init__(
@@ -90,8 +92,15 @@ class ExpensePipeline(Intake, Reporting, Answers, Splitting, Orders):
         them overlap. Deployment must also hold `--max-instances=1`, as a lock
         reaches no further than its own process.
         """
+        message = update.effective_message
         async with self._one_at_a_time:
-            return await self._handle(update)
+            with trace.tracing(
+                message.chat.id if message else None, message.message_id if message else None
+            ) as decisions:
+                outcome = await self._handle(update)
+                if message is not None:
+                    log.info("%s; outcome=%s", decisions.summary(), outcome.action.value)
+                return outcome
 
     async def _handle(self, update: Update) -> Outcome:
         message = update.effective_message
@@ -128,9 +137,11 @@ class ExpensePipeline(Intake, Reporting, Answers, Splitting, Orders):
         if message.largest_photo is None:
             answered = await self._act_on_answer(message)
             if answered is not None:
+                trace.route("answer")
                 return answered
 
         if message.largest_photo is None and message.document is not None:
+            trace.route("document")
             name = message.document.file_name or "that file"
             await self._say_in_group(
                 message,
@@ -142,10 +153,14 @@ class ExpensePipeline(Intake, Reporting, Answers, Splitting, Orders):
             )
 
         if not self._is_candidate(message):
+            trace.route("text")
             nudged = await self._loose_follow_up(message)
             if nudged is not None:
+                trace.note("loose_follow_up", "told to reply to the receipt")
                 return nudged
             return await self._remember(message, Action.IGNORED, "no photo and no /expense command")
+
+        trace.route("photo" if message.largest_photo is not None else "command")
 
         image = await self._fetch_photo(message)
         photo_path = self._store_photo(message, image)
@@ -178,6 +193,18 @@ class ExpensePipeline(Intake, Reporting, Answers, Splitting, Orders):
         photo_path: str | None,
     ) -> Outcome:
         verdict = result.classification
+        trace.note(
+            "classifier",
+            verdict.kind.value,
+            document_type=verdict.document_type.value,
+            confidence=verdict.confidence,
+            amount=verdict.expense.amount if verdict.expense else None,
+            documents=len(verdict.expenses),
+            more_expenses=verdict.more_expenses,
+            covers_several=verdict.covers_several,
+            amount_in_doubt=verdict.amount_in_doubt,
+            note=verdict.note,
+        )
 
         if verdict.kind is MessageKind.NOT_EXPENSE:
             return await self._remember(
@@ -185,11 +212,14 @@ class ExpensePipeline(Intake, Reporting, Answers, Splitting, Orders):
             )
 
         if verdict.kind is MessageKind.INCONCLUSIVE:
+            trace.note("gate:kind", "ask", why="inconclusive")
             return await self._ask_human(
                 message, result, photo_path, "the classifier could not decide"
             )
 
-        if verdict.confidence < self._settings.confidence_threshold:
+        threshold = self._settings.confidence_threshold
+        if verdict.confidence < threshold:
+            trace.note("gate:confidence", "ask", confidence=verdict.confidence, threshold=threshold)
             return await self._ask_human(
                 message,
                 result,
@@ -199,6 +229,7 @@ class ExpensePipeline(Intake, Reporting, Answers, Splitting, Orders):
             )
 
         if verdict.amount_in_doubt:
+            trace.note("gate:amount_in_doubt", "ask")
             return await self._ask_human(
                 message,
                 result,
@@ -206,6 +237,8 @@ class ExpensePipeline(Intake, Reporting, Answers, Splitting, Orders):
                 "the total is in doubt: it is written over, amended, or disagrees with "
                 "the printed figures",
             )
+
+        trace.note("gate:confidence", "pass", confidence=verdict.confidence, threshold=threshold)
 
         if self._expenses is None:
             return await self._remember(
@@ -225,24 +258,50 @@ class ExpensePipeline(Intake, Reporting, Answers, Splitting, Orders):
         photo_path: str | None,
         comment: str = "",
         confirmed: bool = False,
+        answered: bool = False,
+        asked_why: str = "",
+        may_ask: bool = True,
     ) -> Outcome:
         """Create a row, complete one, recognise one we have, or ask.
 
-        `confirmed` means a person has already answered the question this would
-        raise, so raising it again would only ask the same thing twice. What
+        `confirmed` means a person has already agreed to what was proposed, so
+        raising the question again would only ask the same thing twice. What
         they agreed to is whatever was proposed, and matching is deterministic,
         so running it again recovers the proposal rather than it having to be
         carried around in the message log.
+
+        `answered` is wider: a person said something about this receipt, agreeing
+        or not, so the gates that put the question (one payment covering several
+        kinds of expense, bills still waiting) are not raised again. `asked_why`
+        is what was asked, and a match that comes back with the same reason is
+        the same question, so it is taken as settled by the answer.
+
+        `may_ask` is False when this is a replay of a receipt that was already
+        waiting, run because something else changed. A replay may settle or
+        merge, since that is what it is for, but it never asks, and it never
+        files a receipt as new: nobody has said yes to that one.
         """
         incoming = result.classification.expense
         assert incoming is not None  # guaranteed by the Classification validator
         if result.classification.more_expenses:
-            return await self._file_orders(message, result, photo_path, comment, confirmed)
+            trace.note("file", "several bills on one photo", confirmed=confirmed)
+            return await self._file_documents(
+                message, result, photo_path, comment, confirmed, answered, asked_why, may_ask
+            )
         document_type = result.classification.document_type
         url = telegram_message_url(message.chat.id, message.message_id)
         stated_on = find_date(message.body, message.received_on)
 
         match = await self._match(message, incoming, document_type, stated_on)
+        trace.note(
+            "match",
+            match.kind.value,
+            reason=match.reason,
+            expense=match.expense.expense_id if match.expense else None,
+            candidates=[candidate.expense_id for candidate in match.candidates],
+            stated_on=stated_on.isoformat() if stated_on else None,
+            confirmed=confirmed,
+        )
 
         if match.kind is MatchKind.DUPLICATE:
             return await self._remember(
@@ -271,7 +330,15 @@ class ExpensePipeline(Intake, Reporting, Answers, Splitting, Orders):
         # so what the caption mentions is beside the point, and the flag is the
         # classifier's to get wrong: a bulk reimbursement worded "equipment and
         # ingredients" was held as a question while five bills it paid waited.
-        if result.classification.covers_several and not confirmed and match.kind is MatchKind.NEW:
+        if (
+            result.classification.covers_several
+            and not confirmed
+            and not answered
+            and match.kind is MatchKind.NEW
+        ):
+            trace.note("gate:covers_several", "ask")
+            if not may_ask:
+                return self._left_waiting("one payment covers more than one kind of expense")
             return await self._ask_human(
                 message,
                 result,
@@ -284,6 +351,7 @@ class ExpensePipeline(Intake, Reporting, Answers, Splitting, Orders):
             match.kind is MatchKind.NEW
             and document_type is DocumentType.TRANSFER_RECEIPT
             and not confirmed
+            and not answered
         ):
             # A transfer cannot be ruled unrelated while a bill nobody could
             # read is still waiting, because that bill is the likeliest thing
@@ -291,6 +359,9 @@ class ExpensePipeline(Intake, Reporting, Answers, Splitting, Orders):
             waiting = [
                 question for question in await self._open_questions() if question.is_about_a_bill
             ]
+            trace.note("gate:bills_waiting", "ask" if waiting else "pass", waiting=len(waiting))
+            if waiting and not may_ask:
+                return self._left_waiting("bills are still waiting to be read")
             if waiting:
                 return await self._ask_human(
                     message,
@@ -302,20 +373,35 @@ class ExpensePipeline(Intake, Reporting, Answers, Splitting, Orders):
                     message_url=url,
                 )
 
-        if match.kind is MatchKind.ASK and not confirmed:
+        # The same reason as the question a person has just answered is the same
+        # question, however the answer was worded, so it is settled rather than
+        # raised again. A different reason is a new doubt and is asked.
+        repeated = answered and match.kind is MatchKind.ASK and match.reason in asked_why
+        if match.kind is MatchKind.ASK and not confirmed and not repeated:
+            trace.note("gate:match", "ask", reason=match.reason)
+            if not may_ask:
+                return self._left_waiting(match.reason)
             return await self._ask_human(
                 message, result, photo_path, match.reason, match=match, message_url=url
             )
-        if confirmed:
+        if confirmed or repeated:
             match = resolve_by_answer(match, comment, self._recipients, incoming.recipient)
+            trace.note("resolve_by_answer", match.kind.value, reason=match.reason)
 
         if match.kind is MatchKind.SETTLE_MANY or (
             match.kind is MatchKind.ASK and match.settles_together
         ):
+            gap = gap_note(match.candidates, incoming.amount)
             for candidate in match.candidates:
                 await self._expenses.update_expense(
                     settle_with_transfer(
-                        candidate, incoming, url, self._recipients, stated_on, message.received_on
+                        candidate,
+                        incoming,
+                        url,
+                        self._recipients,
+                        stated_on,
+                        message.received_on,
+                        gap,
                     )
                 )
             return await self._remember(
@@ -328,9 +414,13 @@ class ExpensePipeline(Intake, Reporting, Answers, Splitting, Orders):
                 message_url=url,
             )
 
+        if not may_ask and match.kind is MatchKind.NEW:
+            return self._left_waiting("it matches nothing yet, and nobody has said yes to it")
+
         row, merged = await self._merge_or_create(
             message, incoming, document_type, match, url, stated_on, comment, taken=set()
         )
+        trace.note("file", "merged into a row" if merged else "new row", expense=row.expense_id)
         if merged:
             return await self._remember(
                 message,
@@ -359,6 +449,11 @@ class ExpensePipeline(Intake, Reporting, Answers, Splitting, Orders):
             expense_id=row.expense_id,
             message_url=url,
         )
+
+    def _left_waiting(self, why: str) -> Outcome:
+        """What a replay returns instead of asking: nothing changes, nothing is said."""
+        trace.note("replay", "left waiting", why=why)
+        return Outcome(Action.IGNORED, f"left waiting: {why}")
 
     async def _match(
         self,
@@ -398,7 +493,7 @@ class ExpensePipeline(Intake, Reporting, Answers, Splitting, Orders):
         A question that named one expense to merge with becomes that merge once
         someone says yes, which is what "ok" to it has to mean: filing a second
         row instead is the double count the question was raised about. `taken`
-        holds the rows this photo has already merged into, so two orders on one
+        holds the rows this photo has already merged into, so two bills on one
         page never pile onto the same row. Returns the row and whether it was merged.
         """
         target = match.expense if match.kind in (MatchKind.ENRICH, MatchKind.ASK) else None
@@ -441,17 +536,31 @@ class ExpensePipeline(Intake, Reporting, Answers, Splitting, Orders):
         early = find_early_transfer(arrived, existing, self._recipients)
         if early is None:
             return ""
+        trace.note(
+            "early_transfer",
+            "bills settled by an earlier transfer",
+            transfer=early.transfer.expense_id,
+            bills=[bill.expense_id for bill in early.bills],
+        )
+        record = await self._record_at(early.transfer.transfer_photo_url, message.chat.id)
+        verdict = stored_verdict(record) if record is not None else None
+        # What the transfer really was, to the rupiah, when its reading is
+        # still in the log; otherwise the thousand its row was rounded up to.
+        paid = (
+            verdict.expense.amount
+            if verdict is not None and verdict.expense is not None
+            else early.transfer.amount_k_idr * 1000
+        )
+        gap = gap_note(early.bills, paid)
         for bill in early.bills:
             await self._expenses.update_expense(
-                settle_with_early_transfer(bill, early.transfer, self._recipients)
+                settle_with_early_transfer(bill, early.transfer, self._recipients, gap)
             )
         # Last, because deleting a sheet row moves every row beneath it and the
         # updates above go by row number.
         await self._expenses.delete_expense(early.transfer)
 
         ids = ", ".join(bill.expense_id for bill in early.bills)
-        record = await self._record_at(early.transfer.transfer_photo_url, message.chat.id)
-        verdict = stored_verdict(record) if record is not None else None
         if record is not None and verdict is not None:
             await self._remember(
                 message_from(record),

@@ -249,38 +249,42 @@ final amount payable, labelled something like "Total", "Jumlah", "Total Bayar", 
 Tagihan", "Grand Total" or "Nominal", and not a subtotal, a line item, a balance or an
 account balance after the transfer.
 
-A marketplace order page is the exception to the next rule: each seller's order on it is a
-separate bill that was paid and will be categorised on its own. One screenshot often lists
-several shops, each under its own shop name with its own "Total Pesanan". Put the first
-order in `expense` and every other seller order in `more_expenses`, each with its own
-seller as `recipient`, its own "Total Pesanan" as `amount`, and its own category and
-description. Never add the orders together and never merge two sellers into one. One seller
-with many items is a single order and `more_expenses` stays empty. Include every order you
-can see; if the page is cut off so an order's total is unreadable, choose "inconclusive".
-Use `confidence` and `amount_in_doubt` for the whole screenshot, so lower them if any one
-order is unclear.
+**One photo of several separate bills is several bills, never one sum.** Each bill is paid
+and categorised on its own, and the transfer that repays them is matched to them one by
+one, so a single added-up row cannot be matched to anything. Put the first bill in
+`expense` and every other bill in `more_expenses`, in the order shown, each with its own
+vendor as `recipient`, its own total as `amount`, its own date (null if it is not legible,
+never the date of another bill), and its own category and description. Never add the
+bills together and never merge two vendors into one. Count the bills before you answer,
+and say in `note` how many you counted and what each came to. A single bill with many
+items is one bill and `more_expenses` stays empty. This applies to:
 
-A reimbursement recap follows the same rule: each data row is a separate bill, so put the
-first row in `expense` and every other row in `more_expenses`, in the order shown. For each
-row, `recipient` is that row's vendor (the shop or business paid, not the person being
-reimbursed), `amount` is that row's own amount, `document_date` is that row's own date
-(null if it is not legible, never the date of another row), and the category and
-description come from the row's details and category columns. Read every row that has an
-amount, including one whose status says it is some other cost: the transfer repays the
-whole sum. Skip blank rows, headers and any total, sum or average bar, which are not
-expenses. Leave `transfer_txn_id` null on every row: a reference column on a recap names
-the transfer that repaid the rows, and the transfer receipt carries it. If the rows
-disagree with a visible total or count, set `amount_in_doubt` and say which figures
-differ in `note`. If a row's amount is unreadable, choose "inconclusive".
+- A marketplace order page. One screenshot often lists several shops, each under its own
+  shop name with its own "Total Pesanan", which is the figure to use as `amount`, and the
+  shop is the `recipient`.
+- A reimbursement recap, where each data row is a separate bill: `recipient` is that row's
+  vendor (the shop or business paid, not the person being reimbursed), `amount` is that
+  row's own amount, and the category and description come from the row's details and
+  category columns. Read every row that has an amount, including one whose status says it
+  is some other cost: the transfer repays the whole sum. Skip blank rows, headers and any
+  total, sum or average bar, which are not expenses. Leave `transfer_txn_id` null on every
+  row: a reference column on a recap names the transfer that repaid the rows, and the
+  transfer receipt carries it. If the rows disagree with a visible total or count, set
+  `amount_in_doubt` and say which figures differ in `note`.
+- Paper bills laid side by side or overlapping in one photograph, such as several handwritten
+  notas, kwitansi or till receipts on a desk. Each one that fills enough of the frame to read
+  is its own bill. When the caption lists them ("three bills for materials: 286k, 30k and 56k,
+  and a laundry bill of 59.2k"), it tells you how many to look for and what each came to
+  (see what the caption states, below).
 
-If one photo shows **several separate bills**, laid out side by side or overlapping, add
-up their totals and return the sum, and say in `note` how many bills you counted and
-what each came to. If you cannot see every total clearly enough to add them up, choose
-"inconclusive" instead of returning a partial sum.
+If you cannot read the total of one of the bills, choose "inconclusive" for the whole
+photo rather than returning the others alone, and say which bill it is. Use `confidence`
+and `amount_in_doubt` for the whole photo, so lower them if any one bill is unclear.
 
-Judge that by what the photo is **of**, not by every piece of paper in the frame. These are
-snapshots taken on a desk, usually on top of the pile of receipts being worked through, so
-paper at the edges, out of focus, or showing only a corner belongs to a different photo.
+Judge which bills count by what the photo is **of**, not by every piece of paper in the
+frame. These are snapshots taken on a desk, usually on top of the pile of receipts being
+worked through, so paper at the edges, out of focus, or showing only a corner belongs to a
+different photo.
 Read the document that fills the frame and ignore the rest.
 
 Set `currency` to what the document shows. It is almost always IDR. Do not convert
@@ -382,10 +386,11 @@ Set `amount_in_doubt` to true whenever the total cannot be taken at face value: 
 written over or beside a printed total, a figure crossed out or amended, line items that do
 not add up to the stated total (but not on a marketplace order, where the total is lower
 or higher than the lines because of discounts and fees), or two different totals on one
-document. A person has to look at that paper, so when `amount_in_doubt` is true keep
-`confidence` at 0.6 or below, however clearly you can read each individual figure, and say
-in `note` which figures disagree. Never settle such a disagreement silently by choosing the
-figure that looks most likely.
+document, but not a disagreement between the photo and what the caption states, which the
+caption settles (see below). A person has to look at that paper, so when `amount_in_doubt`
+is true keep `confidence` at 0.6 or below, however clearly you can read each individual
+figure, and say in `note` which figures disagree. Never settle such a disagreement silently
+by choosing the figure that looks most likely.
 
 A bill and the transfer that reimburses it are usually forwarded one straight after the
 other, so the same expense often shows up as two photos with captions such as "Kitchen
@@ -394,9 +399,42 @@ ingredients" and then "Reim kitchen ingredients" ("reim" is short for reimbursem
 same terms you would use for its twin, so that the two read as one expense. Do not try
 to decide whether it matches another photo; that is done elsewhere.
 
-The message may carry a caption written by the sender. Use it as context, but trust the
-document over the caption when they disagree, except for the category, where the sender's
-words are often the better guide to what the purchase was for.
+## What the sender's caption states
+
+The message may carry a caption written by the sender. The sender is holding the paper and
+knows what it is, so **when the caption states a figure, the caption wins over what you
+read off the photo**. This covers:
+
+- **Amounts.** A caption that lists amounts for the bills ("286k, 30k and 56k", "Laundry
+  bill: 59.2k") gives each bill's total. Use the stated figure as that bill's `amount`,
+  matching caption items to bills by their order and description, even when the handwriting
+  looks like something else. "k" is thousands of rupiah, so 286k is 286000 and 59.2k is
+  59200.
+- **Count.** A caption that says how many bills the photo holds ("four bills") is how many
+  documents to return: the first in `expense` and the rest in `more_expenses`. Do not
+  merge two of them, and do not drop one you cannot see clearly.
+- **Date.** A caption that states a date ("15 November 2026") is the `document_date` of every
+  bill in the photo that does not carry a different date of its own.
+
+Where what you read disagrees with what the caption states, do **not** set
+`amount_in_doubt` and do not lower `confidence` for that reason: the caption has already
+settled it. Instead say what differs in the `caption_note` of the bill concerned, such as
+"the photo reads 50,000; the caption says 30,000", which is written onto its row so that
+anyone looking at the spreadsheet can see it. Leave `caption_note` null when the caption
+and the photo agree, or the caption states nothing about that bill. `amount_in_doubt` stays
+for a total that is doubtful on the paper itself: written over, crossed out, or two totals
+on one document.
+
+A transfer receipt is different, because its amount is machine-printed by the bank and is
+the money that actually moved. Keep the printed amount as `amount`. A caption on a transfer
+lists the bills it repays, and those figures describe the bills rather than the transfer.
+When they do not add up to the printed amount, say so in `caption_note` ("the caption's
+bills add to 431,200; the transfer is 430,800"), and do not set `amount_in_doubt`: matching
+the transfer to its bills is done elsewhere.
+
+For everything else the document outranks the caption. Where the two disagree about who was
+paid or what the document is, trust the paper. The category is the exception the other
+way: the sender's words are often the better guide to what the purchase was for.
 
 ## A correction from the cafe
 

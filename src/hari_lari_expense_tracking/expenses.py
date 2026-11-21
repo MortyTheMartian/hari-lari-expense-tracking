@@ -98,6 +98,11 @@ def _rupiah(amount: int) -> str:
     return f"{amount:,} IDR".replace(",", ".")
 
 
+def caption_comment(note: str) -> str:
+    """How a disagreement between the caption and the document reads on the row."""
+    return f"caption used: {note.rstrip('.')}"
+
+
 def build_expense(
     incoming: ExtractedExpense,
     document_type: DocumentType,
@@ -129,6 +134,10 @@ def build_expense(
     if printed_on is not None and not evidence.transfer and printed_on > received_on:
         printed_on = None
     expense_date = stated_on or printed_on or received_on
+    if incoming.caption_note:
+        # The caption won, so the row carries the figure it stated. What the
+        # photo said instead is kept here, where whoever reads the sheet sees it.
+        comment = _note(comment, caption_comment(incoming.caption_note))
     if stated_on is not None:
         comment = _note(comment, DATE_GIVEN_BY_HAND)
     elif printed_on is None and (misread := incoming.misread_date_note(received_on)):
@@ -222,6 +231,10 @@ def merge_evidence(
             elif note := incoming.misread_date_note(received_on):
                 updates["comment"] = _note(existing.comment, note)
 
+    if incoming.caption_note:
+        updates["comment"] = _note(
+            str(updates.get("comment", existing.comment)), caption_comment(incoming.caption_note)
+        )
     return existing.model_copy(update=updates)
 
 
@@ -232,6 +245,7 @@ def settle_with_transfer(
     recipients: RecipientBook,
     stated_on: date | None = None,
     received_on: date | None = None,
+    gap: str = "",
 ) -> ExpenseRecord:
     """One of several bills paid off by a single transfer.
 
@@ -247,13 +261,12 @@ def settle_with_transfer(
         stated_on,
         received_on,
     )
-    return merged.model_copy(
-        update={"comment": _note(merged.comment, "settled together with other bills")}
-    )
+    comment = _note(merged.comment, "settled together with other bills")
+    return merged.model_copy(update={"comment": _note(comment, gap) if gap else comment})
 
 
 def settle_with_early_transfer(
-    bill: ExpenseRecord, transfer: ExpenseRecord, recipients: RecipientBook
+    bill: ExpenseRecord, transfer: ExpenseRecord, recipients: RecipientBook, gap: str = ""
 ) -> ExpenseRecord:
     """A bill paid off by a transfer that was filed before the bill arrived.
 
@@ -275,8 +288,30 @@ def settle_with_early_transfer(
         if is_dated_by_hand(transfer.comment):
             updates["comment"] = _note(bill.comment, DATE_GIVEN_BY_HAND)
     merged = bill.model_copy(update=updates)
-    return merged.model_copy(
-        update={"comment": _note(merged.comment, "settled together with other bills")}
+    comment = _note(merged.comment, "settled together with other bills")
+    return merged.model_copy(update={"comment": _note(comment, gap) if gap else comment})
+
+
+def _k(idr: float) -> str:
+    """Rupiah as thousands, without a trailing .0: 430800 is '430.8', 432000 is '432'."""
+    return f"{idr / 1000:,.1f}".removesuffix(".0")
+
+
+def gap_note(bills: Sequence[ExpenseRecord], transfer_idr: float) -> str:
+    """What to write on each bill when its batch and the transfer differ a little.
+
+    Each bill is stored rounded up to the thousand, so a batch that paid exactly
+    the transfer still reads a little over it, and a transfer typed by a person
+    may be off by a few hundred. Matching accepts the difference; this keeps it
+    visible on the row, so nobody wonders later why the figures do not agree.
+    Nothing is written when the two agree.
+    """
+    total = sum(bill.amount_k_idr for bill in bills) * 1000
+    if abs(total - transfer_idr) < 1:
+        return ""
+    return (
+        f"{len(bills)} bills total {_k(total)} k against a transfer of {_k(transfer_idr)} k; "
+        f"gap of {_k(abs(total - transfer_idr))} k accepted"
     )
 
 

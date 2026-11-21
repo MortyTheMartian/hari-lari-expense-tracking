@@ -1,6 +1,7 @@
 """What the pipeline does once the classifier has given a verdict."""
 
 import json
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -21,9 +22,14 @@ def build(telegram, settings, classifier):
     )
 
 
-def logged(settings) -> list[dict]:
+def logged_everything(settings) -> list[dict]:
     text = settings.message_log_path.read_text(encoding="utf-8").strip()
     return [json.loads(line) for line in text.splitlines() if line]
+
+
+def logged(settings) -> list[dict]:
+    """What the group sent, without what the bot said back."""
+    return [row for row in logged_everything(settings) if row["action"] != "bot_said"]
 
 
 async def handle(pipeline, **kwargs):
@@ -160,3 +166,53 @@ async def test_a_text_only_expense_command_reaches_the_classifier_without_an_ima
     image, caption = classifier.calls[0]
     assert image is None
     assert "transport" in caption
+
+
+async def test_what_the_bot_says_is_logged_against_the_message_it_answered(settings, telegram):
+    classifier = FakeClassifier(
+        make_result(kind=MessageKind.INCONCLUSIVE, note="unreadable", expense=None)
+    )
+    pipeline = build(telegram, settings, classifier)
+
+    await handle(pipeline, with_photo=True, message_id=100)
+
+    said = [row for row in logged_everything(settings) if row["action"] == "bot_said"]
+    assert len(said) == 1
+    assert said[0]["message_id"] == telegram.last_question_id
+    assert said[0]["body"] == telegram.sent[0][1]
+    assert said[0]["detail"] == "reply to 100"
+    assert said[0]["sender"] == "bot"
+    # The question itself is still recorded against the receipt it was about.
+    assert [row["question_message_id"] for row in logged(settings)] == [telegram.last_question_id]
+
+
+async def test_a_bot_message_is_never_an_open_question(settings, telegram, stores):
+    classifier = FakeClassifier(
+        make_result(kind=MessageKind.INCONCLUSIVE, note="unreadable", expense=None)
+    )
+    pipeline = build(telegram, settings, classifier)
+    await handle(pipeline, with_photo=True, message_id=100)
+
+    open_ones = await pipeline._log.open_questions(datetime.now(UTC) - timedelta(hours=1))
+
+    assert [record.message_id for record in open_ones] == [100]
+
+
+async def test_a_failure_to_log_what_was_said_does_not_lose_the_reply(settings, telegram):
+    classifier = FakeClassifier(
+        make_result(kind=MessageKind.INCONCLUSIVE, note="unreadable", expense=None)
+    )
+    pipeline = build(telegram, settings, classifier)
+    real_record = pipeline._log.record
+
+    async def refuse_bot_lines(record):
+        if record.action.value == "bot_said":
+            raise RuntimeError("sheet unavailable")
+        await real_record(record)
+
+    pipeline._log.record = refuse_bot_lines
+
+    await handle(pipeline, with_photo=True, message_id=100)
+
+    assert len(telegram.sent) == 1
+    assert logged(settings)[0]["question_message_id"] == telegram.last_question_id

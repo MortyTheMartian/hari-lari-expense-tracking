@@ -93,12 +93,23 @@ class Action(StrEnum):
     SETTLED_MANY = "settled several bills"
     IGNORED = "ignored"
     ASKED_HUMAN = "asked human"
+    # A receipt that was asked about twice and still could not be settled. It is
+    # no longer an open question, so nothing replays it or asks about it again;
+    # the owner was told and decides what becomes of it.
+    PARKED = "parked"
     ANSWERED = "answered"
     DUPLICATE_MESSAGE = "duplicate message"
     DUPLICATE_EXPENSE = "duplicate expense"
     AWAITING_CLASSIFIER = "awaiting classifier"
     AWAITING_SHEET = "awaiting sheet"
     CHAT_MIGRATED = "chat migrated"
+    # Written by hand-off tooling, never by the pipeline: it closes a receipt
+    # whose question or expense was withdrawn, so the log's newest word on it
+    # is neither an open question nor a row that no longer exists.
+    WITHDRAWN = "withdrawn"
+    # What the bot itself said in the group. Not a message it received: its id
+    # is the bot's own message's, and `detail` names the message it replied to.
+    BOT_SAID = "bot_said"
 
 
 # --------------------------------------------------------------------------- #
@@ -163,6 +174,17 @@ class ExtractedExpense(BaseModel):
     transfer_txn_id: str | None = Field(
         description="The transaction or reference number on a transfer receipt, which "
         "identifies the payment uniquely. Null for bills."
+    )
+    caption_note: str | None = Field(
+        default=None,
+        description=(
+            "Only when the sender's caption states an amount, count or date for this "
+            "document that differs from what the document itself shows: what the document "
+            "shows and what the caption says, for instance 'the photo reads 50,000; the "
+            "caption says 30,000'. The caption's figure is the one used in `amount` or "
+            "`document_date`. Null when they agree or the caption says nothing about this "
+            "document."
+        ),
     )
 
     @field_validator("document_date")
@@ -362,13 +384,13 @@ class Classification(BaseModel):
     more_expenses: list[ExtractedExpense] = Field(
         default_factory=list,
         description=(
-            "Only for a marketplace order page (Shopee, Tokopedia, Lazada and similar) that "
-            "holds several seller orders, or a reimbursement recap spreadsheet with one row "
-            "per expense. `expense` is the first order or row and each further one goes "
-            "here, every one with its own seller or vendor as recipient, its own amount "
-            "('Total Pesanan' on a marketplace page), its own date where it has one, and its "
-            "own category. Empty for everything else, including a receipt with many items "
-            "and an order page with one seller."
+            "Only when one photo holds several separate bills: seller orders on a marketplace "
+            "page (Shopee, Tokopedia, Lazada and similar), rows of a reimbursement recap "
+            "spreadsheet, or paper bills laid side by side. `expense` is the first bill and "
+            "each further one goes here, every one with its own seller or vendor as "
+            "recipient, its own total (its own 'Total Pesanan' on a marketplace page), its "
+            "own date where it has one, and its own category. Empty for everything else, "
+            "including a receipt with many items and an order page with one seller."
         ),
     )
 
@@ -393,7 +415,7 @@ class Classification(BaseModel):
         if self.kind is MessageKind.EXPENSE and self.expense is None:
             raise ValueError("kind is 'expense' but no expense was extracted")
         if self.more_expenses:
-            # Several orders are several bills. Giving one transfer receipt's
+            # Several documents are several bills. Giving one transfer receipt's
             # reference to several rows would make each look like a duplicate
             # of the others, so only a bill may be read this way.
             if self.expense is None:
@@ -404,7 +426,7 @@ class Classification(BaseModel):
 
     @property
     def expenses(self) -> list[ExtractedExpense]:
-        """Every expense read off the photo: one, or one per seller order."""
+        """Every expense read off the photo: one, or one per separate bill."""
         if self.expense is None:
             return []
         return [self.expense, *self.more_expenses]

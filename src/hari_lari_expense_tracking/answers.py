@@ -3,6 +3,7 @@
 import logging
 from datetime import UTC, datetime, timedelta
 
+from . import trace
 from .classifier import ClassificationResult
 from .expenses import (
     build_expense,
@@ -17,6 +18,7 @@ from .outcome import Outcome, message_from, stored_verdict
 from .pricing import Usage
 from .prompt import correction_caption
 from .replies import Answer, Reply, find_date, parse_reply, what_went_wrong
+from .reporting import MAX_QUESTIONS
 from .schema import (
     Action,
     Classification,
@@ -176,11 +178,20 @@ class Answers:
             questions = [targeted, *questions]
         stale = await self._already_settled(message, questions)
         if stale is not None:
+            trace.note("already_settled", "told it was settled")
             return stale
         if not questions:
             return await self._loose_follow_up(message) or await self._nothing_waiting(message)
 
         asked, intent, amount = await self._understand(message, questions)
+        trace.note(
+            "understand_answer",
+            intent.value if intent else "not an answer",
+            answers=asked.message_id if asked else None,
+            amount_idr=amount,
+            open_questions=[question.message_id for question in questions],
+            read_by="model" if self._last_interpretation else "parser",
+        )
         if asked is None:
             return None if intent is None else await self._not_understood(message, intent)
 
@@ -223,6 +234,7 @@ class Answers:
                 return await self._remember(
                     message, Action.IGNORED, "agreement with a receipt that is already filed"
                 )
+            trace.note("withdraw", "row withdrawn for a correction", receipt=targeted.message_id)
             await self._withdraw(targeted)
 
         receipt = message_from(asked)
@@ -250,16 +262,16 @@ class Answers:
             if corrected is not None and corrected.classification.expense is None:
                 return await self._ask_again(message, asked, corrected)
         if corrected is None and verdict.more_expenses and amount is not None:
-            # One figure cannot say which of several orders it corrects, and
-            # guessing would rewrite a different seller's total.
+            # One figure cannot say which of several bills it corrects, and
+            # guessing would rewrite a different bill's total.
             await self._say_in_group(
                 message,
-                f"That photo holds {len(verdict.expenses)} seller orders, so I cannot tell "
-                "which one that total is for. Say which order and its total, for example "
+                f"That photo holds {len(verdict.expenses)} bills, so I cannot tell "
+                "which one that total is for. Say which bill and its total, for example "
                 "'the Rosce one is 109k', or 'ok' to file them as read.",
             )
             return await self._remember(
-                message, Action.IGNORED, "a single total cannot correct a photo of several orders"
+                message, Action.IGNORED, "a single total cannot correct a photo of several bills"
             )
         if corrected is None:
             corrected = ClassificationResult(
@@ -287,10 +299,15 @@ class Answers:
                 asked.photo_path,
                 comment=comment,
                 confirmed=intent is Intent.AGREES,
+                answered=True,
+                asked_why=asked.detail,
             )
 
         settled = await self._reconsider_open_questions(receipt)
-        await self._say_in_group(message, _confirmation(outcome, settled))
+        if outcome.action not in (Action.ASKED_HUMAN, Action.PARKED):
+            # A new question or a parking notice was already said in the group,
+            # and following it with "Done" would say the opposite.
+            await self._say_in_group(message, _confirmation(outcome, settled))
         await self._tell_owner(answer_notice(message, asked, outcome.detail))
         return outcome
 
@@ -636,6 +653,15 @@ class Answers:
         cost come from the re-reading.
         """
         objection = result.classification.note
+        if await self._log.times_asked(asked.chat_id, asked.message_id) >= MAX_QUESTIONS:
+            kept = stored_verdict(asked)
+            return await self._park(
+                message_from(asked),
+                ClassificationResult(kept, result.usage) if kept is not None else result,
+                asked.photo_path,
+                objection,
+                asked.message_url,
+            )
         question_message_id = await self._say_in_group(
             message,
             f"That still does not settle it: {objection} "
@@ -707,7 +733,9 @@ class Answers:
                 message_from(record),
                 ClassificationResult(verdict, Usage(self._model_name(), 0, 0, 0, 0)),
                 record.photo_path,
+                may_ask=False,
             )
+            trace.note("replay", outcome.action.value, receipt=record.message_id)
             if outcome.action in (Action.SETTLED_MANY, Action.ENRICHED_EXPENSE):
                 settled.append(outcome.detail)
         return settled

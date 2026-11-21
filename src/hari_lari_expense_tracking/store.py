@@ -68,6 +68,10 @@ class MessageRecord(BaseModel):
     confidence: float = 0.0
     classification: dict | None = None
 
+    # Why the pipeline did what it did: the route, every check and how it came
+    # out. See `trace.py`. None for rows written before this column existed.
+    trace: dict | None = None
+
     model: str = ""
     input_tokens: int = 0
     cached_input_tokens: int = 0
@@ -123,6 +127,8 @@ class MessageLog(Protocol):
     ) -> MessageRecord | None: ...
 
     async def latest_for(self, chat_id: int, message_id: int) -> MessageRecord | None: ...
+
+    async def times_asked(self, chat_id: int, message_id: int) -> int: ...
 
 
 class ExpenseStore(Protocol):
@@ -185,6 +191,22 @@ def latest_for(
     return found
 
 
+def times_asked(records: Iterable[MessageRecord], chat_id: int, message_id: int) -> int:
+    """How many questions have been put to the group about one receipt.
+
+    Counted from the log's own records, because the log is append-only and every
+    question leaves one. This is what lets the bot stop at two: a receipt that
+    two questions could not settle is not going to be settled by a third.
+    """
+    return sum(
+        1
+        for record in records
+        if record.chat_id == chat_id
+        and record.message_id == message_id
+        and record.action is Action.ASKED_HUMAN
+    )
+
+
 class JsonlMessageLog:
     """Append-only log on disk, with the seen keys held in memory.
 
@@ -233,6 +255,9 @@ class JsonlMessageLog:
 
     async def latest_for(self, chat_id: int, message_id: int) -> MessageRecord | None:
         return latest_for(self._records(), chat_id, message_id)
+
+    async def times_asked(self, chat_id: int, message_id: int) -> int:
+        return times_asked(self._records(), chat_id, message_id)
 
     def _records(self) -> list[MessageRecord]:
         if not self._path.exists():
@@ -285,3 +310,65 @@ class JsonlExpenseStore:
         self._path.write_text(
             "".join(row.model_dump_json() + "\n" for row in kept), encoding="utf-8"
         )
+
+
+class MemoryMessageLog:
+    """The message log held in a list, for replaying a case without touching disk.
+
+    Behaves exactly like the file-backed log, because it answers every question
+    with the same functions over the same records. Nothing survives the object,
+    which is the point: a replay must start from nothing and leave nothing.
+    """
+
+    def __init__(self, records: Iterable[MessageRecord] = ()) -> None:
+        self.records: list[MessageRecord] = list(records)
+
+    async def seen(self, chat_id: int, message_id: int) -> bool:
+        return any(record.key == (chat_id, message_id) for record in self.records)
+
+    async def record(self, record: MessageRecord) -> None:
+        self.records.append(record)
+
+    async def open_questions(self, since: datetime) -> list[MessageRecord]:
+        return latest_open_questions(self.records, since)
+
+    async def question_asked_as(
+        self, chat_id: int, question_message_id: int
+    ) -> MessageRecord | None:
+        return question_asked_as(self.records, chat_id, question_message_id)
+
+    async def latest_for(self, chat_id: int, message_id: int) -> MessageRecord | None:
+        return latest_for(self.records, chat_id, message_id)
+
+    async def times_asked(self, chat_id: int, message_id: int) -> int:
+        return times_asked(self.records, chat_id, message_id)
+
+
+class MemoryExpenseStore:
+    """The expenses held in a list, numbered the way sheet rows are.
+
+    Row 1 is the header, so the first expense is row 2, and deleting a row
+    moves every row beneath it up. The pipeline updates by row number, so a
+    stand-in that did not shift would hide the bugs that shifting causes.
+    """
+
+    def __init__(self, rows: Iterable[ExpenseRecord] = ()) -> None:
+        self._rows: list[ExpenseRecord] = list(rows)
+
+    @property
+    def rows(self) -> list[ExpenseRecord]:
+        return [row.model_copy(update={"row_number": i}) for i, row in enumerate(self._rows, 2)]
+
+    async def load_expenses(self) -> list[ExpenseRecord]:
+        return self.rows
+
+    async def append_expense(self, expense: ExpenseRecord) -> None:
+        self._rows.append(expense)
+
+    async def update_expense(self, expense: ExpenseRecord) -> None:
+        self._rows = [
+            expense if row.expense_id == expense.expense_id else row for row in self._rows
+        ]
+
+    async def delete_expense(self, expense: ExpenseRecord) -> None:
+        self._rows = [row for row in self._rows if row.expense_id != expense.expense_id]

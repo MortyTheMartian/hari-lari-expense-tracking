@@ -131,3 +131,45 @@ def test_a_handled_update_does_not_alarm_the_owner(client, settings, telegram):
     )
 
     assert not any("failed" in text for text in telegram.texts_to(OWNER_CHAT_ID))
+
+
+def test_logging_is_json_on_stdout_at_info(settings, capsys):
+    """Cloud Run only shows a decision if it is INFO, on stdout, and structured."""
+    import json
+    import logging
+
+    create_app(settings)
+    logging.getLogger("hari_lari_expense_tracking.pipeline").info("decided %s", "x")
+    logging.getLogger("httpx").info("GET https://api.telegram.org/bot123:SECRET/getUpdates")
+
+    lines = [line for line in capsys.readouterr().out.splitlines() if line.strip()]
+    entries = [json.loads(line) for line in lines]
+    assert [e["message"] for e in entries] == ["decided x"]
+    assert entries[0]["severity"] == "INFO"
+
+
+def test_configuring_logging_twice_does_not_double_every_line(settings, capsys):
+    import json
+    import logging
+
+    create_app(settings)
+    create_app(settings)
+    logging.getLogger("hari_lari_expense_tracking.pipeline").warning("once")
+
+    lines = [line for line in capsys.readouterr().out.splitlines() if line.strip()]
+    assert [json.loads(line)["message"] for line in lines] == ["once"]
+
+
+def test_a_logged_exception_carries_its_traceback(settings, capsys):
+    import json
+    import logging
+
+    create_app(settings)
+    try:
+        raise ValueError("boom")
+    except ValueError:
+        logging.getLogger("x").exception("failed")
+
+    entry = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert entry["severity"] == "ERROR"
+    assert "ValueError: boom" in entry["exception"]
