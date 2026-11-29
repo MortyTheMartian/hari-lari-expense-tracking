@@ -273,9 +273,18 @@ class SheetsWorkbook:
         self._spreadsheet = spreadsheet
 
     @classmethod
-    def open(cls, settings: Settings) -> "SheetsWorkbook":
+    def open(cls, settings: Settings, sheet_id: str | None = None) -> "SheetsWorkbook":
+        """The configured spreadsheet, or another one the same account can reach."""
         client = gspread.authorize(_credentials(settings), http_client=RetryingHTTPClient)
-        return cls(client.open_by_key(settings.google_sheet_id))
+        return cls(client.open_by_key(sheet_id or settings.google_sheet_id))
+
+    @property
+    def spreadsheet(self) -> gspread.Spreadsheet:
+        return self._spreadsheet
+
+    @property
+    def title(self) -> str:
+        return self._spreadsheet.title
 
     # --- setup --------------------------------------------------------- #
 
@@ -339,6 +348,10 @@ class SheetsWorkbook:
 
     def _tab(self, title: str) -> gspread.Worksheet:
         return self._spreadsheet.worksheet(title)
+
+    def tab(self, title: str) -> gspread.Worksheet:
+        """Any tab by name, for commands that copy whole rows rather than records."""
+        return self._tab(title)
 
     @property
     def expense_tab(self) -> gspread.Worksheet:

@@ -10,6 +10,7 @@ import argparse
 import asyncio
 import json
 import logging
+import re
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -19,6 +20,7 @@ from .classifier import build_classifier
 from .config import Settings, get_settings
 from .pipeline import ExpensePipeline
 from .pricing import MODEL_RATES
+from .promotion import PromotionRefused, apply_promotion, plan_promotion
 from .review import clean_spreadsheet
 from .sheets import (
     EXPENSE_COLUMNS,
@@ -367,6 +369,103 @@ async def _label_history(settings: Settings, apply: bool) -> int:
     return 0
 
 
+async def _promote(settings: Settings, source_id: str, target_id: str, apply: bool) -> int:
+    """Copy the bot's rows and the whole message log from one sheet to another.
+
+    Both sheets are named on the command line rather than taken from .env,
+    because the one in .env is whichever the bot is pointed at today, and
+    getting the direction of this wrong writes into the wrong books.
+    """
+    if source_id.strip() == target_id.strip():
+        print("The source and the target are the same spreadsheet.")
+        return 1
+    email = service_account_email(settings)
+    if email is None:
+        print(f"No usable credentials. Expected {settings.google_service_account_file}")
+        print("or GOOGLE_SERVICE_ACCOUNT_JSON in the environment.")
+        return 1
+
+    try:
+        source = await asyncio.to_thread(SheetsWorkbook.open, settings, source_id)
+        target = await asyncio.to_thread(SheetsWorkbook.open, settings, target_id)
+        source_title = await asyncio.to_thread(lambda: source.title)
+        target_title = await asyncio.to_thread(lambda: target.title)
+    except Exception as exc:
+        print(f"Could not open both spreadsheets: {type(exc).__name__}: {exc}")
+        print(f"Each must be shared with {email} as an Editor.")
+        return 1
+    print(f"from : {source_title}  ({source_id})")
+    print(f"into : {target_title}  ({target_id})\n")
+
+    try:
+        promotion = await asyncio.to_thread(plan_promotion, source, target)
+    except PromotionRefused as refusal:
+        print(f"Refusing to promote: {refusal}")
+        print("\nNothing was written.")
+        return 1
+
+    expenses = promotion.expenses
+    total = sum(expense.amount_k_idr for expense in expenses)
+    if expenses:
+        end = promotion.expense_start + len(expenses) - 1
+        print(
+            f"{EXPENSES_TAB}: {len(expenses)} rows dated {promotion.first_date} to "
+            f"{promotion.last_date}, {total:,} k IDR, to rows {promotion.expense_start}-{end}"
+        )
+    else:
+        print(f"{EXPENSES_TAB}: no rows of the bot's in the source")
+    if promotion.left_behind:
+        print(f"  {promotion.left_behind} source rows not written by the bot stay where they are")
+    if promotion.log_values:
+        end = promotion.log_start + len(promotion.log_values) - 1
+        print(
+            f"{MESSAGE_LOG_TAB}: {len(promotion.log_values)} rows about {promotion.messages} "
+            f"messages, to rows {promotion.log_start}-{end}"
+        )
+        # Anything the bot logs in the source after this is not in the copy.
+        print(f"  latest logged in the source: {promotion.latest_received}")
+
+    print()
+    for expense in expenses:
+        print(
+            f"  {expense.expense_id}  {expense.expense_date or 'undated':<10} "
+            f"{expense.amount_k_idr:>7,} k  {expense.vendor[:28]:<28}  {expense.description[:40]}"
+        )
+
+    if promotion.overlapping:
+        print(
+            f"\nWARNING: the target already has {len(promotion.overlapping)} rows dated on or "
+            f"after {promotion.first_date}. Check none is the same spending as a row above:"
+        )
+        for row, identifier, when, amount, recipient in promotion.overlapping:
+            print(f"  row {row}: {identifier or '(no id)'}  {when}  {amount} k  {recipient}")
+
+    if not apply:
+        print("\nNothing was written. Run with --apply to back up the target and write these.")
+        return 0
+    if not expenses and not promotion.log_values:
+        print("\nNothing to write.")
+        return 0
+
+    label = re.sub(r"[^a-z0-9]+", "-", target_title.casefold()).strip("-") or "target"
+    try:
+        promoted = await asyncio.to_thread(
+            apply_promotion, target, promotion, settings.data_dir / "backups", label
+        )
+    except PromotionRefused as refusal:
+        print(f"\nStopped: {refusal}")
+        return 1
+    print(f"\nbackup : {promoted.backup_path}")
+    if promoted.expense_rows:
+        first, last = promoted.expense_rows
+        print(f"wrote  : {EXPENSES_TAB} rows {first}-{last}, ids read back and matching")
+    if promoted.log_rows:
+        first, last = promoted.log_rows
+        print(f"wrote  : {MESSAGE_LOG_TAB} rows {first}-{last}")
+    print("\nNext: run `expense-bot audit` against the target.")
+    return 0
+
+
 async def _audit(settings: Settings, local: bool) -> int:
     """Read the finished books and say what looks wrong.
 
@@ -570,6 +669,17 @@ def main(argv: list[str] | None = None) -> int:
         help="write the ids; without this, only says what it would do",
     )
 
+    promote = commands.add_parser(
+        "promote", help="copy the bot's rows and the message log from one sheet into another"
+    )
+    promote.add_argument("--source", required=True, help="the sheet id to copy from")
+    promote.add_argument("--target", required=True, help="the sheet id to append to")
+    promote.add_argument(
+        "--apply",
+        action="store_true",
+        help="back up the target and write; without this, only says what it would do",
+    )
+
     clean = commands.add_parser("clean", help="tidy the hand-kept categories and recipients")
     clean.add_argument(
         "--apply",
@@ -637,6 +747,7 @@ def main(argv: list[str] | None = None) -> int:
         "delete-webhook": lambda: _delete_webhook(settings),
         "audit": lambda: _audit(settings, args.local),
         "label-history": lambda: _label_history(settings, args.apply),
+        "promote": lambda: _promote(settings, args.source, args.target, args.apply),
     }
     try:
         return asyncio.run(handlers[args.command]())

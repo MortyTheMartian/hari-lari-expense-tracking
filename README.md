@@ -341,6 +341,22 @@ reads, so that one was narrowed until the history went quiet. The hand-kept rows
 exempt from anything only the bot promises, since they carry no Expense ID and no photos
 by design: they are history, not mistakes.
 
+## Moving rows between sheets
+
+`expense-bot promote --source <sheet id> --target <sheet id>` copies every row the bot
+wrote (`exp_` ids) and the whole `MessageLog` from one spreadsheet to the end of another,
+ids unchanged. The log goes too because it is what stops a resent receipt being filed
+twice and what lets an old question still be answered. Both ids are given on the command
+line rather than read from `.env`, which names whichever sheet the bot uses today.
+
+Without `--apply` it only says what it would copy and where. It refuses, writing nothing,
+when the headers of either tab differ between the two sheets, when an id or a message is
+already in the target, or when a source row cannot be read back as an expense. With
+`--apply` the target is backed up to `data/backups/` first, checked again for rows added
+since it was read, written in one block per tab, and the ids read back. Rows already in
+the target dated inside the promoted range are listed as a warning, since they may be the
+same spending entered by hand.
+
 ## The sheet
 
 Rows go into `ExpensesByLineItem`, the tab that was being kept by hand, so there is one
