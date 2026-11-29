@@ -428,7 +428,7 @@ async def _promote(settings: Settings, source_id: str, target_id: str, apply: bo
     print()
     for expense in expenses:
         print(
-            f"  {expense.expense_id}  {expense.expense_date or 'undated':<10} "
+            f"  {expense.expense_id}  {str(expense.expense_date or 'undated'):<10} "
             f"{expense.amount_k_idr:>7,} k  {expense.vendor[:28]:<28}  {expense.description[:40]}"
         )
 

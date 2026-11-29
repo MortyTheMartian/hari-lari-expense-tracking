@@ -355,7 +355,9 @@ def test_the_command_writes_only_with_apply(command_line, monkeypatch, tmp_path,
 
     assert cli.main(arguments) == 0
     assert _nothing_written(*sheets.values())
-    assert "Nothing was written" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "Nothing was written" in out
+    assert "exp_20261029_413d19  2026-10-29" in out, "each row listed with its date"
 
     assert cli.main([*arguments, "--apply"]) == 0
 
