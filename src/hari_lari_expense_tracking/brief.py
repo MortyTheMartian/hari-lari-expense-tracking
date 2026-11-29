@@ -85,7 +85,8 @@ class Item(BaseModel):
         description=(
             "The figure in whole rupiah, exactly as written: '286k' is 286000, '59.2k' is "
             "59200, '2,5jt' is 2500000, 'Rp 533.775' is 533775. Null only for the share "
-            "described as the rest; a shop or purpose named without a figure is not an item."
+            "described as the rest or given as a share of the whole; a shop or purpose named "
+            "without a figure is not an item."
         )
     )
     the_rest: bool = Field(
@@ -93,6 +94,17 @@ class Item(BaseModel):
             "True only for a share described as the rest, the remainder, sisanya or what is "
             "left. Its amount is null and is worked out from the total."
         )
+    )
+    # Defaulted so that readings recorded before it existed still load; the
+    # strict schema sent to OpenAI requires it all the same.
+    percent: float | None = Field(
+        default=None,
+        description=(
+            "For a share given as a part of the whole rather than as a figure, that part in "
+            "percent: 'half half' or '50-50' is 50 for each of two shares, 'split evenly "
+            "three ways' 33.33 for each of three, '60/40' 60 and 40, 'a third for the "
+            "builder, the rest kitchen' 33.33 and then the rest. Null when a figure is given."
+        ),
     )
     count: int = Field(
         description=(
@@ -154,10 +166,18 @@ class Directive(BaseModel):
 
 
 class Part(BaseModel):
-    """One share of a payment that covered more than one kind of expense."""
+    """One share of a payment that covered more than one kind of expense.
+
+    A figure, a percent of the whole, or neither, which makes it the rest.
+    """
 
     amount_idr: int | None
     what: str
+    percent: float | None = None
+
+    @property
+    def is_the_rest(self) -> bool:
+        return self.amount_idr is None and self.percent is None
 
 
 class Brief(BaseModel):
@@ -266,6 +286,7 @@ class Brief(BaseModel):
             Part(
                 amount_idr=None if item.the_rest else item.amount_idr,
                 what=item.category_hint or item.vendor_hint or "a share",
+                percent=None if item.the_rest else item.percent,
             )
             for item in self.items
         ]
@@ -278,7 +299,7 @@ class Brief(BaseModel):
         one left as the remainder, or the remainder cannot be worked out.
         """
         parts = self.parts
-        return len(parts) >= 2 and sum(1 for part in parts if part.amount_idr is None) <= 1
+        return len(parts) >= 2 and sum(1 for part in parts if part.is_the_rest) <= 1
 
     @property
     def bills_stated(self) -> int:

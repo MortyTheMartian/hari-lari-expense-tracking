@@ -149,8 +149,8 @@ def _how_to_divide(total: float) -> str:
     # correction left undone.
     return (
         "How should I divide it? Reply with the parts, for example "
-        f"'{_a_plausible_share(total)} for the first, the rest for the other', "
-        "or 'ok' to file it whole as read."
+        f"'{_a_plausible_share(total)} for the first, the rest for the other' or "
+        "'half each', or 'ok' to file it whole as read."
     )
 
 

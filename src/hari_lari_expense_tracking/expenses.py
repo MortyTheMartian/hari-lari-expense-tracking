@@ -55,14 +55,17 @@ def divide(total_idr: int, parts: Sequence["Part"]) -> tuple[list[Share], str]:
 
     One share may be left for the remainder, which is how people actually
     speak -- "1,5jt was the security guard, the rest is wages" -- and the
-    amount is worked out rather than typed.
+    amount is worked out rather than typed. Shares may instead be given as
+    parts of the whole, "half half" or "60/40", and are then worked out too.
     """
     if len(parts) < 2:
         return [], "I need at least two parts to divide it into."
 
-    unstated = [part for part in parts if part.amount_idr is None]
+    unstated = [part for part in parts if part.is_the_rest]
     if len(unstated) > 1:
         return [], "Only one part can be the remainder; the others need an amount."
+    if any(part.percent is not None for part in parts):
+        return _by_proportion(total_idr, parts)
     for part in parts:
         if part.amount_idr is not None and part.amount_idr <= 0:
             return [], f"{part.what} came to nothing, which cannot be right."
@@ -101,6 +104,45 @@ def divide(total_idr: int, parts: Sequence["Part"]) -> tuple[list[Share], str]:
             f"explains up to {_rupiah(allowance)} here, and this is more than that."
         )
     return [Share(part.amount_idr or 0, part.what) for part in parts], ""
+
+
+def _by_proportion(total_idr: int, parts: Sequence["Part"]) -> tuple[list[Share], str]:
+    """Shares given as parts of the whole, in rupiah.
+
+    Every share but one is a whole thousand, and the one left absorbs the odd
+    rupiah: the rest when there is one, the last share otherwise. The sheet
+    rounds each row up to the thousand, so exact halves of 6,322,581 would be
+    filed as 3,162 k twice, 1 k more than the 6,323 k that was sent.
+    """
+    if any(part.amount_idr is not None for part in parts):
+        return [], (
+            "Give every part as a figure or every part as a share of the whole, not some of each."
+        )
+    for part in parts:
+        if part.percent is not None and not 0 < part.percent < 100:
+            return [], f"{part.what} was given {part.percent:g}% of it, which cannot be right."
+
+    given = sum(part.percent or 0 for part in parts)
+    rest = next((index for index, part in enumerate(parts) if part.is_the_rest), None)
+    if rest is not None and given >= 100:
+        return [], f"The shares already come to {given:g}% of it, so there is nothing left over."
+    # Thirds written as 33.33 each come to 99.99, which is all of it.
+    if rest is None and abs(given - 100) > 1:
+        return [], f"Those shares come to {given:g}% of the payment rather than all of it."
+
+    absorbs = rest if rest is not None else len(parts) - 1
+    amounts: list[int] = []
+    for index, part in enumerate(parts):
+        if index == absorbs:
+            amounts.append(0)
+            continue
+        exact = total_idr * (part.percent or 0) / 100
+        thousands = int(exact // 1_000) * 1_000
+        amounts.append(thousands if thousands > 0 else int(exact))
+    amounts[absorbs] = total_idr - sum(amounts)
+    if any(amount <= 0 for amount in amounts):
+        return [], f"{_rupiah(total_idr)} is too little to divide that way."
+    return [Share(amount, part.what) for amount, part in zip(amounts, parts, strict=True)], ""
 
 
 def _rupiah(amount: int) -> str:

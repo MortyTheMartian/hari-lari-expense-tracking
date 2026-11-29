@@ -129,10 +129,12 @@ def item(
     the_rest: bool = False,
     count: int = 1,
     vendor: str | None = None,
+    percent: float | None = None,
 ) -> Item:
     return Item(
         amount_idr=amount_idr,
         the_rest=the_rest,
+        percent=percent,
         count=count,
         vendor_hint=vendor,
         category_hint=what,

@@ -623,7 +623,14 @@ def brief_line(brief: dict[str, Any]) -> str:
 
     def item_text(item: dict[str, Any]) -> str:
         amount = item.get("amount_idr")
-        text = str(amount) if amount is not None else "rest" if item.get("the_rest") else "?"
+        if amount is not None:
+            text = str(amount)
+        elif item.get("the_rest"):
+            text = "rest"
+        elif item.get("percent") is not None:
+            text = f"{item['percent']:g}%"
+        else:
+            text = "?"
         if item.get("count", 1) != 1:
             text += f"x{item['count']}"
         return f"{text}/{item.get('role', '?')}"

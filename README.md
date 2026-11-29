@@ -299,8 +299,13 @@ however you'd say them out loud — "4jt for the kitchen worker, the rest for th
 "2 juta tukang, sisanya dapur" — and one row is filed per part, each categorised against
 the photo on its own, which is how the builder's share reaches Construction Labour and the
 cook's reaches Staff Salary. One part may be left as the rest, since working out a
-remainder is easier for a computer than for someone on a phone. Replying "ok" files it
-whole: dividing is offered, not imposed.
+remainder is easier for a computer than for someone on a phone. Parts can be shares of the
+whole as well — "half half", "bagi dua", "60/40", "a third for the cook, the rest for the
+builder" — and the same goes for a caption that says so up front, which is then divided
+without asking. A share is only taken as one when the message has words for it; "Half
+price coffee beans 640k" stays one 640k expense. Since the books hold whole thousands, every
+share is rounded down to one except the rest (or, without one, the last share), which takes
+the odd rupiah, so the parts still add up exactly. Replying "ok" files it whole: dividing is offered, not imposed.
 
 The shares must still add up to the receipt. A split is the only correction that can
 change what the books say was spent, so the arithmetic is checked before anything is

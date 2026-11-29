@@ -171,7 +171,12 @@ def neighbour_context(neighbours: Sequence[ExpenseRecord]) -> str:
 
 
 def _expected_item(position: int, item: Item) -> str:
-    figure = "the rest of the total" if item.the_rest else f"{item.amount_idr:,} IDR"
+    if item.the_rest:
+        figure = "the rest of the total"
+    elif item.percent is not None:
+        figure = f"{item.percent:g}% of the total"
+    else:
+        figure = f"{item.amount_idr or 0:,} IDR"
     parts = [f"{position}. {figure}"]
     if item.count > 1:
         parts.append(f"the total of {item.count} bills")

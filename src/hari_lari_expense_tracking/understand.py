@@ -248,13 +248,30 @@ def _count_written(said: str, count: int) -> bool:
 
 _EXPENSE_ID = re.compile(r"exp_\d{8}_[0-9a-f]{6}", re.IGNORECASE)
 
+_PROPORTION_WORDS = re.compile(
+    r"\b(half|halves|halve|evenly|equal|equally|thirds?|quarters?|fifty[- ]fifty|"
+    r"setengah|separuh|sepertiga|seperempat|rata|bagi\s+(dua|tiga|empat))\b|\d\s*%",
+    re.IGNORECASE,
+)
+# "50-50", "60/40", "70:30", but not a date or a time: the two must make a whole.
+_PROPORTION_PAIR = re.compile(r"(?<![\d.,])(\d{1,2})\s*[-/:]\s*(\d{1,2})(?![\d.,])")
+
+
+def states_a_proportion(said: str) -> bool:
+    """Whether the words divide something by parts of the whole rather than by figures."""
+    if _PROPORTION_WORDS.search(said):
+        return True
+    return any(int(a) + int(b) == 100 for a, b in _PROPORTION_PAIR.findall(said))
+
 
 def checked(brief: Brief, conversation: Conversation) -> tuple[Brief, list[str]]:
     """The Brief with every claim the sender did not make taken out.
 
     Figures are held to what `find_amounts` finds in the text, and an item
     left without one is dropped whole, because a shop or a share with no
-    figure says nothing a reconciliation could check. A date is the
+    figure says nothing a reconciliation could check. A share given as a
+    percent of the whole stays only if the words divide by proportion at all
+    ("half half", "evenly", "60/40"); the arithmetic is `divide`'s. A date is the
     one `find_date` would vouch for, or none, by the same rule that a typed
     date outranks everything and so must never be a guess. A count stays only
     if it is written or is the number of figures listed, and an id only if
@@ -267,19 +284,32 @@ def checked(brief: Brief, conversation: Conversation) -> tuple[Brief, list[str]]
     whole = parse_amount(said)
     if whole is not None:
         written.add(whole)
+    proportional = states_a_proportion(said)
     items: list[Item] = []
     for item in brief.items:
         update: dict[str, Any] = {}
-        if item.the_rest and item.amount_idr is not None:
-            doubts.append(
-                f"dropped {item.amount_idr:,} IDR given for the rest, which is worked out"
-            )
-            update["amount_idr"] = None
-        elif item.amount_idr is not None and item.amount_idr not in written:
-            doubts.append(f"dropped {item.amount_idr:,} IDR, which is not written in the message")
+        amount, percent = item.amount_idr, item.percent
+        if item.the_rest and amount is not None:
+            doubts.append(f"dropped {amount:,} IDR given for the rest, which is worked out")
+            amount = None
+        elif amount is not None and amount not in written:
+            doubts.append(f"dropped {amount:,} IDR, which is not written in the message")
+            amount = None
+            if percent is None:
+                continue
+        if percent is not None:
+            if amount is not None or item.the_rest:
+                # A figure written, or the rest, says more than a share of it.
+                percent = None
+            elif not proportional:
+                doubts.append(f"dropped a share of {percent:g}%, which the message does not state")
+                continue
+        if amount is None and not item.the_rest and percent is None:
             continue
-        elif item.amount_idr is None and not item.the_rest:
-            continue
+        if amount != item.amount_idr:
+            update["amount_idr"] = amount
+        if percent != item.percent:
+            update["percent"] = percent
         if item.count < 1:
             update["count"] = 1
         items.append(item.model_copy(update=update) if update else item)
@@ -381,7 +411,8 @@ Every figure the sender wrote, in the order written, one item each, in whole rup
 a quantity, a weight, a time of day, a date or an expense id is not a figure. Never add a figure
 that is not written in this message: not from the question, not from earlier messages, and not
 by adding figures up. A shop or a purpose named without a figure ("Eggs", "Salary construction
-workers") is not an item; leave items empty when no figure is written.
+workers") is not an item; leave items empty when no figure is written. The one exception is a
+payment divided by parts of the whole rather than by figures (see `percent`).
 
 - `count`: how many bills that one figure is the total of, normally 1. "Three building materials
   bills: total 372,000" is one item of 372000 with count 3; "three bills: 286k, 30k and 56k" is
@@ -393,6 +424,13 @@ workers") is not an item; leave items empty when no figure is written.
   the sender's words ("building materials", "laundry", "the kitchen worker").
 - `the_rest`: true only for a share described as the rest, sisanya or what is left, which then
   has a null amount. At most one item may be the rest.
+- `percent`: for a payment divided by parts of the whole, one item per share with a null amount
+  and that share in percent, never a figure you worked out. "Salary split half half kitchen
+  worker and construction worker" is two items of 50, for the kitchen worker and the
+  construction worker; "50-50", "split evenly", "sama rata" and "bagi dua" are the same.
+  "Evenly between the three of them" is three items of 33.33; "60/40 kitchen and builder" is 60
+  and 40; "half for the cook, the rest dapur" is 50 and then the rest. Null for every other
+  item.
 
 ## declared_count, stated_date, relation, directives
 
@@ -432,10 +470,11 @@ answer is unlikely to be a correction.
   the photo holds several bills, with a figure for each ("these are four bills: 286k, 30k, 56k
   and a laundry bill of 59.2k"), corrects the reading too, with `declared_count` set.
 - "splits_the_expense": one payment covered more than one kind of expense and they say how to
-  divide it: "4jt for the kitchen worker, 3jt for the builder", "2 juta tukang, sisanya dapur".
-  One item per share, two at the least. A list of figures each naming a shop or a bill ("260k
-  Restoware, 99k toko 39, 136k dapur Prima") given for a transfer is NOT a split: it says which
-  bills the transfer paid, so it is "agrees" with relation "reimburses_these". A split divides
+  divide it: "4jt for the kitchen worker, 3jt for the builder", "2 juta tukang, sisanya dapur",
+  "half half kitchen and builder". One item per share, two at the least. A list of figures each
+  naming a shop or a bill ("260k Restoware, 99k toko 39, 136k dapur Prima") given for a transfer
+  is NOT a split: it says which bills the transfer paid, so it is "agrees" with relation
+  "reimburses_these". A split divides
   one payment by what it was for, not by whose bill, and several bills in one photo are
   several documents, not one payment to divide.
 - "unclear": it could mean more than one of these, or answers something that was not asked.

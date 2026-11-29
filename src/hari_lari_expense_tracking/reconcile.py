@@ -274,8 +274,13 @@ def _against_bills(claims: Brief, work: _Working) -> None:
     figures = [item for item in claims.items if item.role is not Role.TRANSFER]
     if not figures:
         return
-    if work.verdict.covers_several and count == 1 and len(figures) >= 2:
+    if count == 1 and len(figures) >= 2 and (work.verdict.covers_several or _shares(figures)):
         _divide(figures, work)
+        return
+    # Parts of the whole only ever divide one payment; against several bills
+    # they say nothing about any one of them.
+    figures = [item for item in figures if item.percent is None]
+    if not figures:
         return
     if any(item.count != 1 or item.the_rest for item in figures):
         _against_a_total(figures, work, declared)
@@ -427,21 +432,33 @@ def _against_a_total(figures: list[Item], work: _Working, declared: int | None) 
     )
 
 
+def _shares(figures: list[Item]) -> bool:
+    """Whether the caption divides by parts of the whole, which only a division does."""
+    return any(item.percent is not None for item in figures)
+
+
+def _share_named(part: Part) -> str:
+    if part.percent is not None:
+        return f"{part.percent:g}% for {part.what}"
+    if part.amount_idr is None:
+        return f"the rest for {part.what}"
+    return f"{figure(part.amount_idr)} for {part.what}"
+
+
 def _divide(figures: list[Item], work: _Working) -> None:
     """Shares the caption gives one payment, checked by the rule an answer's are."""
     document = work.documents[0]
     total = document.amount_idr or 0
     parts = [
-        Part(amount_idr=None if item.the_rest else item.amount_idr, what=_what(item) or "a share")
+        Part(
+            amount_idr=None if item.the_rest else item.amount_idr,
+            what=_what(item) or "a share",
+            percent=None if item.the_rest else item.percent,
+        )
         for item in figures
     ]
     shares, complaint = divide(total, parts)
-    named = _listed(
-        [
-            f"{'the rest' if p.amount_idr is None else figure(p.amount_idr)} for {p.what}"
-            for p in parts
-        ]
-    )
+    named = _listed([_share_named(p) for p in parts])
     if complaint or not shares:
         work.conflict(
             Kind.DIVISION,
@@ -464,13 +481,16 @@ def _against_a_transfer(claims: Brief, work: _Working) -> None:
     """
     document = work.documents[0]
     paid = document.amount_idr or 0
-    bills = [item for item in claims.items if item.role is not Role.TRANSFER]
+    bills = [
+        item for item in claims.items if item.role is not Role.TRANSFER and item.percent is None
+    ]
     sent = [item for item in claims.items if item.role is Role.TRANSFER and item.amount_idr]
 
     # The shares of one transfer are money sent as much as bought, so a share
     # the model marked 'transfer' is still a share.
     shares = without_a_total(list(claims.items), None)
-    if work.verdict.covers_several and len(shares) >= 2 and claims.relation not in _REPAYS:
+    divides = work.verdict.covers_several or _shares(shares)
+    if divides and len(shares) >= 2 and claims.relation not in _REPAYS:
         _divide(shares, work)
         return
 
