@@ -53,6 +53,13 @@ one expense or the same question asked twice. A batch of photos arrives within s
 this is the normal case rather than a rare race. The lock reaches only as far as its own
 process, so the service must also be deployed with `--max-instances=1`.
 
+Waiting its turn is slow, and Telegram does not wait long: handled inside the webhook call,
+a batch kept requests open for over a minute and Telegram delivered nine of them again.
+Deployed, the webhook therefore only puts each update on a Cloud Tasks queue and answers at
+once, and the queue posts it back to `/telegram/process` one at a time. Each task is named
+after its update, so a repeated delivery is refused by the queue before it costs a Sheets
+read, and an instance that dies mid-update is retried by the queue instead of losing it.
+
 ## Status
 
 End to end: a photo arrives, is read, is matched against the expenses already on file, and
@@ -137,6 +144,22 @@ will not do both:
 uv run expense-bot set-webhook https://<your-cloud-run-host>/telegram/webhook
 uv run expense-bot delete-webhook   # to go back to polling
 ```
+
+Give the webhook its queue. One dispatch at a time is what keeps updates in order and off
+each other's lock; the runtime service account needs to create tasks, and the service is
+told the queue and its own address:
+
+```bash
+gcloud tasks queues create telegram-updates --location=<region> \
+  --max-concurrent-dispatches=1 --max-attempts=5 --min-backoff=10s --max-backoff=300s
+gcloud tasks queues add-iam-policy-binding telegram-updates --location=<region> \
+  --member=serviceAccount:<runtime-account> --role=roles/cloudtasks.enqueuer
+gcloud run services update <service> --region=<region> --update-env-vars \
+  CLOUD_TASKS_QUEUE=projects/<project>/locations/<region>/queues/telegram-updates,PUBLIC_URL=https://<your-cloud-run-host>
+```
+
+Without `CLOUD_TASKS_QUEUE` the webhook handles each update itself, as it did before, and
+it falls back to that whenever the queue refuses a task, logging an error.
 
 A question nobody answers is chased rather than forgotten: one reminder after 30 minutes,
 then at 08:00 Bali the next morning the owner is told and the receipt is parked (a reply to

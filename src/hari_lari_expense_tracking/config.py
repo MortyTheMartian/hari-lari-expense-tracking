@@ -78,6 +78,19 @@ class Settings(BaseSettings):
         "instance, so the server refuses to start without a reachable sheet unless this is set.",
     )
 
+    cloud_tasks_queue: str = Field(
+        default="",
+        description="projects/<project>/locations/<region>/queues/<queue>. When set, the "
+        "webhook queues each update there and answers Telegram at once, and Cloud Tasks "
+        "posts it back to /telegram/process. Blank handles each update inside the webhook "
+        "call, which is what a local server needs.",
+    )
+    public_url: str = Field(
+        default="",
+        description="This service's own https address, which Cloud Tasks calls back. "
+        "Required with CLOUD_TASKS_QUEUE.",
+    )
+
     @field_validator("telegram_group_chat_id", "telegram_owner_chat_id", mode="before")
     @classmethod
     def _blank_is_unset(cls, value: object) -> object:

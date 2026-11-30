@@ -2,6 +2,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 from hari_lari_expense_tracking.app import (
+    PROCESS_PATH,
+    PROCESS_SECRET_HEADER,
     SECRET_HEADER,
     TICK_PATH,
     TICK_SECRET_HEADER,
@@ -137,6 +139,111 @@ def test_a_handled_update_does_not_alarm_the_owner(client, settings, telegram):
     )
 
     assert not any("failed" in text for text in telegram.texts_to(OWNER_CHAT_ID))
+
+
+class FakeQueue:
+    def __init__(self, answer: bool | Exception = True) -> None:
+        self.answer = answer
+        self.put_calls: list[tuple[int, bytes]] = []
+
+    async def put(self, update_id: int, body: bytes) -> bool:
+        self.put_calls.append((update_id, body))
+        if isinstance(self.answer, Exception):
+            raise self.answer
+        return self.answer
+
+
+def test_it_refuses_a_queue_with_no_address_to_call_back(settings):
+    settings.cloud_tasks_queue = "projects/p/locations/l/queues/q"
+
+    with pytest.raises(RuntimeError, match="PUBLIC_URL"):
+        create_app(settings)
+
+
+def test_with_a_queue_the_webhook_answers_without_handling_the_update(client, settings, telegram):
+    queue = FakeQueue()
+    client.app.state.queue = queue
+
+    response = client.post(
+        WEBHOOK_PATH,
+        json=make_update(update_id=42, with_photo=True, caption="cement"),
+        headers={SECRET_HEADER: settings.telegram_webhook_secret},
+    )
+
+    assert response.status_code == 200
+    assert [update_id for update_id, _ in queue.put_calls] == [42]
+    assert telegram.downloaded == [], "handling is left to the queued task"
+
+
+def test_an_update_already_queued_is_answered_and_not_handled_again(client, settings, telegram):
+    client.app.state.queue = FakeQueue(answer=False)
+
+    response = client.post(
+        WEBHOOK_PATH,
+        json=make_update(with_photo=True),
+        headers={SECRET_HEADER: settings.telegram_webhook_secret},
+    )
+
+    assert response.status_code == 200
+    assert telegram.downloaded == []
+
+
+def test_an_update_the_queue_refuses_is_handled_in_the_webhook(client, settings, telegram):
+    client.app.state.queue = FakeQueue(answer=RuntimeError("Cloud Tasks is down"))
+
+    response = client.post(
+        WEBHOOK_PATH,
+        json=make_update(with_photo=True, caption="cement"),
+        headers={SECRET_HEADER: settings.telegram_webhook_secret},
+    )
+
+    assert response.status_code == 200
+    assert telegram.downloaded == ["large"]
+
+
+def test_a_forged_webhook_call_is_not_queued(client):
+    queue = FakeQueue()
+    client.app.state.queue = queue
+
+    client.post(WEBHOOK_PATH, json=make_update(with_photo=True), headers={SECRET_HEADER: "no"})
+
+    assert queue.put_calls == []
+
+
+def test_a_queued_update_without_the_secret_is_refused(client, telegram):
+    for headers in ({}, {PROCESS_SECRET_HEADER: "not-the-secret"}):
+        response = client.post(PROCESS_PATH, json=make_update(with_photo=True), headers=headers)
+        assert response.status_code == 403
+    assert telegram.downloaded == []
+
+
+def test_a_queued_update_is_handled_when_cloud_tasks_delivers_it(client, settings, telegram):
+    response = client.post(
+        PROCESS_PATH,
+        json=make_update(with_photo=True, caption="cement"),
+        headers={PROCESS_SECRET_HEADER: settings.telegram_webhook_secret},
+    )
+
+    assert response.status_code == 200
+    assert telegram.downloaded == ["large"]
+
+
+def test_a_queued_update_that_fails_answers_200_and_tells_the_owner(client, settings, telegram):
+    """A non-2xx would have Cloud Tasks run a half-handled update again."""
+
+    async def explode(file_id: str) -> bytes:
+        raise RuntimeError("Telegram is down")
+
+    telegram.download_photo = explode
+
+    response = client.post(
+        PROCESS_PATH,
+        json=make_update(with_photo=True),
+        headers={PROCESS_SECRET_HEADER: settings.telegram_webhook_secret},
+    )
+
+    assert response.status_code == 200
+    assert len(telegram.texts_to(OWNER_CHAT_ID)) == 1
 
 
 def test_a_tick_without_the_secret_is_refused(client):

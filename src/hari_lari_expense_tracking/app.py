@@ -12,6 +12,7 @@ from fastapi import FastAPI, Header, Request, Response
 from .classifier import build_classifier
 from .config import Settings, get_settings
 from .pipeline import ExpensePipeline
+from .queueing import UpdateQueue
 from .sheets import build_stores
 from .telegram import TelegramClient, Update
 from .understand import build_understander
@@ -20,6 +21,9 @@ log = logging.getLogger(__name__)
 
 WEBHOOK_PATH = "/telegram/webhook"
 SECRET_HEADER = "x-telegram-bot-api-secret-token"
+PROCESS_PATH = "/telegram/process"
+# Sent by Cloud Tasks with each queued update, holding the same secret as the webhook.
+PROCESS_SECRET_HEADER = "x-process-secret"
 TICK_PATH = "/tick"
 # Sent by the scheduler that calls TICK_PATH, holding the same secret as the webhook.
 TICK_SECRET_HEADER = "x-tick-secret"
@@ -67,6 +71,20 @@ def configure_logging(level: int = logging.INFO) -> None:
         logging.getLogger(name).setLevel(logging.WARNING)
 
 
+async def _handle(pipeline: ExpensePipeline, update: Update) -> None:
+    # Telegram, and Cloud Tasks for a queued update, retry anything not
+    # answered with a 200, so a failure here must not become a retry storm.
+    # Nothing reaches the message log unless the message was handled, so a
+    # message lost this way is visible by its absence and can be replayed. The
+    # owner is told as well, so that absence is not the only way anyone finds out.
+    try:
+        outcome = await pipeline.handle(update)
+        log.info("update %s -> %s", update.update_id, outcome)
+    except Exception as error:
+        log.exception("update %s failed and will not be retried", update.update_id)
+        await pipeline.report_failure(update, error)
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     configure_logging()
     resolved = settings or get_settings()
@@ -76,6 +94,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     if not resolved.telegram_webhook_secret:
         raise RuntimeError(
             "TELEGRAM_WEBHOOK_SECRET is not set; refusing to serve an unauthenticated webhook"
+        )
+    if resolved.cloud_tasks_queue and not resolved.public_url:
+        raise RuntimeError(
+            "CLOUD_TASKS_QUEUE is set without PUBLIC_URL, so queued updates have nowhere to go"
         )
 
     @asynccontextmanager
@@ -93,10 +115,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             expenses=expenses,
             understander=build_understander(resolved),
         )
+        queue = (
+            UpdateQueue(
+                resolved.cloud_tasks_queue,
+                resolved.public_url.rstrip("/") + PROCESS_PATH,
+                PROCESS_SECRET_HEADER,
+                resolved.telegram_webhook_secret,
+            )
+            if resolved.cloud_tasks_queue
+            else None
+        )
+        app.state.queue = queue
         try:
             yield
         finally:
             await telegram.aclose()
+            if queue is not None:
+                await queue.aclose()
 
     app = FastAPI(
         title="Hari Lari expense tracking",
@@ -123,21 +158,35 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             log.warning("rejected a webhook call with a bad secret token")
             return Response(status_code=403)
 
-        update = Update.model_validate(await request.json())
+        body = await request.body()
+        update = Update.model_validate_json(body)
 
-        # Telegram keeps retrying anything not answered with a 200, so a failure
-        # here must not become a retry storm. Nothing reaches the message log
-        # unless the message was handled, so a message lost this way is visible
-        # by its absence and can be replayed. The owner is told as well, so that
-        # absence is not the only way anyone finds out.
-        pipeline = request.app.state.pipeline
-        try:
-            outcome = await pipeline.handle(update)
-            log.info("update %s -> %s", update.update_id, outcome)
-        except Exception as error:
-            log.exception("update %s failed and will not be retried", update.update_id)
-            await pipeline.report_failure(update, error)
+        # A queue that cannot take the update is no reason to lose it: handled
+        # here it is only slow, as every update was before the queue.
+        queue = request.app.state.queue
+        if queue is not None:
+            try:
+                queued = await queue.put(update.update_id, body)
+            except Exception:
+                log.exception("could not queue update %s; handling it here", update.update_id)
+            else:
+                log.info("update %s %s", update.update_id, "queued" if queued else "already queued")
+                return Response(status_code=200)
 
+        await _handle(request.app.state.pipeline, update)
+        return Response(status_code=200)
+
+    # Called by Cloud Tasks with an update the webhook queued, one at a time.
+    @app.post(PROCESS_PATH)
+    async def process(
+        request: Request,
+        secret: str | None = Header(default=None, alias=PROCESS_SECRET_HEADER),
+    ) -> Response:
+        if not hmac.compare_digest(secret or "", resolved.telegram_webhook_secret):
+            log.warning("rejected a queued update with a bad secret")
+            return Response(status_code=403)
+        update = Update.model_validate_json(await request.body())
+        await _handle(request.app.state.pipeline, update)
         return Response(status_code=200)
 
     # Called by Cloud Scheduler, so that questions are chased and held
