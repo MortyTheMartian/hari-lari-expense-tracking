@@ -452,6 +452,12 @@ same person once as `Recipient One Example Ab`. Recipients are therefore matched
 normalised prefix rather than on equality, with `config/recipient_aliases.csv` mapping
 variants onto one canonical name.
 
+That file holds real names, so it is not tracked. Copy
+`config/recipient_aliases.example.csv` to `config/recipient_aliases.csv` and fill in your
+own. The Docker build copies `config/` from the working tree, so build the image from a
+checkout that has the real file; an image built in CI would otherwise run with no aliases
+and log a warning at startup.
+
 ## Cost
 
 At five to ten expenses a day, with about two photos each, this is a few dollars a month.

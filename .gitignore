@@ -6,6 +6,9 @@
 service-account*.json
 credentials*.json
 
+# Real names stay local: copy config/recipient_aliases.example.csv to this path
+config/recipient_aliases.csv
+
 # Real expense data and receipt images stay local
 data/*
 !data/.gitkeep
