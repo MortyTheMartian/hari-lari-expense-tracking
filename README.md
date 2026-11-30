@@ -1,9 +1,99 @@
 # Hari Lari expense tracking
 
-Expenses at Hari Lari get documented the way they actually happen: someone in the team
-photographs a bill or a bank transfer receipt and drops it into our Telegram group. This
-service watches that group, decides whether a message documents an expense, reads the
-fields off the photo, and writes one row per expense into our Google Sheet.
+**Turn photos of bills and bank transfers, posted in a Telegram group, into clean,
+de-duplicated rows in a Google Sheet. No forms, no app to learn, and no data entry.**
+
+## Summary
+
+Small businesses rarely have an expense system. They have a chat group where staff post a
+photo of every bill and every bank transfer, and someone re-types it all into a
+spreadsheet at month end. That is slow, and it goes wrong in one predictable way: the same
+expense gets counted twice, once from the bill and once from the payment that settled it.
+
+This service closes that gap. It watches the group, reads each photo with a vision model,
+and keeps the books up to date as the messages arrive:
+
+- **Zero change for the team.** People keep doing what they already do: post a photo.
+- **One row per expense, not per photo.** A bill and its transfer receipt, which arrive as
+  separate messages and often days apart, are matched and merged into one row. One transfer
+  that settles five bills is matched to those five rows rather than filed as a sixth
+  expense for the full total.
+- **It asks instead of guessing.** Anything uncertain (a low-confidence read, a possible
+  duplicate, a payment that could belong to two bills) becomes a question in the group,
+  answered in plain language such as "ok", "260k" or "half and half". Nothing doubtful
+  is written to the books.
+- **Auditable.** Every message, decision and model call is logged, including its token
+  cost, so you can see why a row exists and what each expense cost to process. The model
+  is a few dollars a month at five to ten expenses a day.
+- **Runs on Cloud Run** as a small FastAPI service, or locally over Telegram long polling
+  for development. It is Python 3.13, with no database beyond the Google Sheet itself.
+
+**Scope.** This is a working production system built around one business: its sheet
+layout, its expense categories and its Indonesian bank and receipt formats. The matching,
+dialogue and safety machinery is general. Reusing it for another business means changing
+`categories.py`, `prompt.py` and the column headers, not the pipeline.
+
+## Contents
+
+- [How it fits together](#how-it-fits-together) and [a worked example](#a-worked-example)
+- [How a message travels](#how-a-message-travels), then [Matching a document to an expense](#matching-a-document-to-an-expense) and [Answering a question](#answering-a-question)
+- [Setup](#setup), [Running it](#running-it) and [Deploying to Cloud Run](#deploying-to-cloud-run)
+- [The sheet](#the-sheet), [Checking the books](#checking-the-books) and [Cost](#cost)
+- [Development](#development)
+
+## How it fits together
+
+```mermaid
+flowchart LR
+    G["Telegram group<br/>photos and replies"] -->|webhook| W["FastAPI service<br/>(Cloud Run)"]
+    W -->|enqueue by update id| Q["Cloud Tasks<br/>one at a time"]
+    Q -->|/telegram/process| P["Pipeline"]
+    P --> C["Vision model<br/>structured JSON"]
+    C --> M["Matcher<br/>bill vs transfer"]
+    M -->|new / enrich| S[("Google Sheet<br/>Expenses + MessageLog")]
+    M -->|unsure| A["Question in the group"]
+    A -->|answer| G
+    T["Cloud Scheduler<br/>/tick"] -.->|reminders| P
+```
+
+| Piece | What it is | Where it lives |
+| --- | --- | --- |
+| Intake | Webhook, secret check, de-duplication by Telegram `message_id` | `app.py`, `intake.py` |
+| Reading | Vision model returning a strict JSON schema | `classifier.py`, `prompt.py`, `schema.py` |
+| Matching | Pairs a bill with its transfer, by transaction id, amount and date | `matching.py` |
+| Dialogue | Asks, reads free-text answers, splits one payment into parts | `dialogue.py`, `answers.py`, `splitting.py` |
+| Storage | Google Sheet as the database, plus an audit log tab | `sheets.py`, `store.py` |
+| Safety nets | Audit command, promote command, chasing of unanswered questions | `audit.py`, `promotion.py`, `chasing.py` |
+
+## A worked example
+
+On Monday a staff member posts a photo of a fruit bill for 269,000 rupiah. The service
+reads it and files a row with the bill attached and no payment yet. On Wednesday the owner
+posts the bank transfer receipt that reimbursed that staff member. It names a person, not
+the fruit shop, so names cannot be used to pair them. The service matches on **identical
+amount, within three days** and **completes the existing row**. The result is one expense
+with two photos behind it, not two rows. If two unpaid bills had the same amount and date,
+it would not pick one: it would ask in the group which one the transfer settles.
+
+## Glossary
+
+Terms used below for readers coming from BI, software or automation:
+
+- **Webhook / long polling**: two ways to receive Telegram messages. A webhook is Telegram
+  calling your public URL. Long polling is your process asking Telegram repeatedly, which
+  needs no public address and is what development uses.
+- **Idempotent**: handling the same message twice has the same effect as handling it once.
+  Telegram redelivers, so this is required.
+- **Structured outputs**: the model is constrained to a JSON schema, so an invalid
+  reply cannot come back at all.
+- **Classifier**: here, the one model call that reads a photo and says whether it is an
+  expense, whether it is a bill or a transfer, and what the fields are.
+- **k IDR**: thousands of Indonesian rupiah, the unit the sheet has always used.
+  102,500 IDR is `103`, always rounded up.
+- **Cloud Run / Cloud Tasks / Cloud Scheduler**: Google Cloud's serverless container host,
+  work queue, and cron.
+
+## The core idea
 
 The design question that shapes everything here is that **a bill and its transfer receipt
 are two documents describing one expense**. They arrive as separate messages, sometimes
@@ -62,10 +152,11 @@ read, and an instance that dies mid-update is retried by the queue instead of lo
 
 ## Status
 
-End to end: a photo arrives, is read, is matched against the expenses already on file, and
-becomes a new row, a completed row, or a question. Questions are answered by typing in the
-group, and the answer is read by the model; there are no tap buttons. The pieces for Cloud
-Run are in the repo: the `Dockerfile`, the CI workflow and the `set-webhook` command below.
+In production. End to end: a photo arrives, is read, is matched against the expenses
+already on file, and becomes a new row, a completed row, or a question. Questions are
+answered by typing in the group, and the answer is read by the model; there are no tap
+buttons. Everything for Cloud Run is in the repo: the `Dockerfile`, the CI workflow, and
+the `set-webhook` command below.
 
 ## Setup
 
@@ -74,6 +165,7 @@ You need [uv](https://docs.astral.sh/uv/). It installs Python 3.13 and all depen
 ```bash
 uv sync
 cp .env.example .env   # then fill in the bot token
+cp config/recipient_aliases.example.csv config/recipient_aliases.csv   # your own name variants
 ```
 
 ### The Telegram setting that decides whether any of this works
@@ -134,11 +226,42 @@ uv run expense-bot poll     # watch the group, no public URL needed
 
 With `TELEGRAM_GROUP_CHAT_ID` still blank, `poll` watches every chat and prints the chat id
 of whatever arrives, which is how you find the group's id. Fill it in afterwards so other
-chats are ignored. Every photo is saved to `data/photos/` (unless `KEEP_PHOTOS=false`) and every message, expense or
-not, is appended to `data/message_log.jsonl`.
+chats are ignored. Every photo is saved to `data/photos/` (unless `KEEP_PHOTOS=false`) and
+every message, expense or not, is appended to `data/message_log.jsonl`.
 
-Once deployed, point Telegram at the service and polling stops being available — Telegram
-will not do both:
+To work on the classifier, run it straight against image files, with no Telegram involved.
+This prints the verdict and what the call cost side by side, which is the only honest way
+to weigh accuracy against price:
+
+```bash
+uv run expense-bot classify data/photos/*.jpg
+uv run expense-bot classify a-bill.jpg --model gpt-6.1-terra --caption "semen"
+uv run expense-bot costs    # what the message log says we have spent so far
+```
+
+## Deploying to Cloud Run
+
+Build the image from `Dockerfile` and deploy it. Three flags are load-bearing, not tuning:
+`--max-instances=1`, because the lock that serialises messages only reaches as far as its
+own process; `--allow-unauthenticated`, because Telegram must be able to reach the URL and
+the secret header does the authenticating; and `--timeout=300`, to match the queue's
+dispatch deadline. Credentials go in as secrets (Secret Manager) rather than plain
+environment variables. Check liveness at `/health`, not `/healthz`, which Cloud Run's front
+end intercepts.
+
+```bash
+gcloud run deploy <service> --image <region>-docker.pkg.dev/<project>/<repo>/<image>:<tag> \
+  --region=<region> --max-instances=1 --allow-unauthenticated --timeout=300 \
+  --set-secrets=TELEGRAM_BOT_TOKEN=<secret>:latest,OPENAI_API_KEY=<secret>:latest,TELEGRAM_WEBHOOK_SECRET=<secret>:latest,GOOGLE_SERVICE_ACCOUNT_JSON=<secret>:latest \
+  --set-env-vars=GOOGLE_SHEET_ID=<sheet id>,TELEGRAM_GROUP_CHAT_ID=<group id>,TELEGRAM_OWNER_CHAT_ID=<owner id>
+```
+
+The service refuses to start when `TELEGRAM_WEBHOOK_SECRET` is unset, or when a sheet is
+configured but unreachable, rather than quietly falling back to a local file that Cloud Run
+would lose.
+
+Then point Telegram at it. Once a webhook is set, polling stops being available, because
+Telegram will not do both:
 
 ```bash
 uv run expense-bot set-webhook https://<your-cloud-run-host>/telegram/webhook
@@ -172,16 +295,6 @@ gcloud scheduler jobs create http expense-bot-tick --location=<region> \
   --schedule="*/15 * * * *" --http-method=POST \
   --uri=https://<your-cloud-run-host>/tick \
   --headers="X-Tick-Secret=$TELEGRAM_WEBHOOK_SECRET"
-```
-
-To work on the classifier, run it straight against image files, with no Telegram involved.
-This prints the verdict and what the call cost side by side, which is the only honest way
-to weigh accuracy against price:
-
-```bash
-uv run expense-bot classify data/photos/*.jpg
-uv run expense-bot classify a-bill.jpg --model gpt-6.1-terra --caption "semen"
-uv run expense-bot costs    # what the message log says we have spent so far
 ```
 
 ## The classifier
@@ -446,11 +559,13 @@ a current one so the history can be migrated and the classifier scored against i
 
 ### Recipients
 
-Bank transfer screenshots truncate recipient names at 24 characters, which is why the sheet
-holds `Recipient Two Example Aaa` and `Recipient One Example Aa` — both exactly 24 — and the
-same person once as `Recipient One Example Ab`. Recipients are therefore matched on a
-normalised prefix rather than on equality, with `config/recipient_aliases.csv` mapping
-variants onto one canonical name.
+Bank transfer screenshots truncate recipient names at about 24 characters, so the same
+person can appear as `Recipient Two Example Aaa` in one place and `Recipient Two Example
+Aaa Bbbb` in another. Recipients are therefore matched on a normalised prefix (at least 12
+characters, with case and punctuation ignored) rather than on equality. A prefix cannot
+reconcile a plain typo, such as `Recipient One Example Aa` against `Recipient One Example
+Ab`, which differ in one letter; those variants are listed in
+`config/recipient_aliases.csv`, which maps each onto one canonical name.
 
 That file holds real names, so it is not tracked. Copy
 `config/recipient_aliases.example.csv` to `config/recipient_aliases.csv` and fill in your
@@ -464,7 +579,7 @@ At five to ten expenses a day, with about two photos each, this is a few dollars
 The input side is naturally capped because every call is one image and a fixed prompt, and
 the output side is capped because the response must fit the JSON schema.
 
-The one real cost risk is that GPT-5 is a reasoning model and reasoning tokens bill as
+The one real cost risk is that the model is a reasoning model and reasoning tokens bill as
 output. Left at default effort a single call can emit thousands of them and cost more than
 the entire budget, so `reasoning_effort` is pinned low and every call's token count is
 written to `MessageLog` to be checked against our ceiling of $0.02 per expense.
