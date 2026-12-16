@@ -50,6 +50,8 @@ from .matching import (
     find_early_transfer,
     find_match,
     find_stated_bills,
+    find_transfer_sent_just_before,
+    paid_by_named_transfer,
     resolve_by_answer,
 )
 from .recipients import RecipientBook
@@ -60,6 +62,7 @@ from .schema import (
     ExpenseRecord,
     ExtractedExpense,
     evidence_for,
+    round_up_to_k_idr,
 )
 
 # How long a transfer waits for the bills its caption announced before the
@@ -506,17 +509,24 @@ def _steps_one(
     return steps
 
 
-def _settle_early(created: list[ExpenseRecord], s: Situation) -> list[Step]:
+def _settle_early(
+    created: list[ExpenseRecord], s: Situation, merging: frozenset[str] = frozenset()
+) -> list[Step]:
     """Bills about to be filed that pay a transfer already filed on its own.
 
     That transfer arrived with nothing to settle, so it became a row; once its
     bills are in, the row is the batch counted a second time. A transfer held
     for its bills never becomes that row, so this is what is left for one
     sent with no caption while nothing was being asked about.
+
+    `merging` are the rows another bill on the same photo is about to merge
+    into. One of them is no longer a transfer on its own, and taking it over
+    as well deletes the row that bill was just merged into.
     """
     if not created:
         return []
-    early = find_early_transfer(created, [*s.existing, *created], s.recipients)
+    existing = [row for row in s.existing if row.expense_id not in merging]
+    early = find_early_transfer(created, [*existing, *created], s.recipients)
     if early is None:
         return []
     return [
@@ -537,6 +547,9 @@ def _plan_documents(verdict: Classification, s: Situation) -> Planned:
     half filed.
     """
     documents = verdict.expenses
+    recap = _recap_of_the_transfer_before(documents, s)
+    if recap is not None:
+        return recap
     matches = [_match(document, DocumentType.BILL, s) for document in documents]
     if not s.confirmed:
         for document, match in zip(documents, matches, strict=True):
@@ -559,6 +572,73 @@ def _plan_documents(verdict: Classification, s: Situation) -> Planned:
     return Planned(_plan(s, DocumentType.BILL, Status.READY, reason, steps=steps))
 
 
+def _recap_of_the_transfer_before(
+    documents: Sequence[ExtractedExpense], s: Situation
+) -> Planned | None:
+    """Every bill on the photo as a row of its own, taking over the transfer sent just before.
+
+    None unless the bills add up to exactly one such transfer (see
+    `find_transfer_sent_just_before`). The bills are then not matched one by
+    one, because the transfer accounts for all of them, and a bill that happens
+    to cost what some older transfer did is not that transfer's.
+    """
+    amounts = [document.amount_idr for document in documents]
+    if any(amount is None for amount in amounts):
+        return None
+    transfer = find_transfer_sent_just_before(
+        [round_up_to_k_idr(amount or 0) for amount in amounts], s.existing, s.message_id
+    )
+    if transfer is None:
+        return None
+    reason = (
+        f"the {len(documents)} bills on this photo add up to {transfer.expense_id} "
+        f"({transfer.amount_k_idr} k IDR), the transfer sent just before it"
+    )
+    return Planned(_paid_by(documents, transfer, reason, s))
+
+
+def plan_paid_by(
+    verdict: Classification, transfer: ExpenseRecord, s: Situation
+) -> tuple[Plan | None, str]:
+    """The plan for bills a person says this transfer paid, or why it cannot be.
+
+    One bill completes the transfer's row, as its missing half. Several become
+    a row each and take the transfer over, which removes its row.
+    """
+    documents = verdict.expenses
+    amounts = [document.amount_idr for document in documents]
+    if any(amount is None for amount in amounts):
+        return None, "one of the bills is not in IDR"
+    why_not = paid_by_named_transfer(
+        [round_up_to_k_idr(amount or 0) for amount in amounts], transfer
+    )
+    if why_not:
+        return None, why_not
+    reason = f"a person said {transfer.expense_id} paid {_bills(len(documents))} on this photo"
+    return _paid_by(documents, transfer, reason, s), ""
+
+
+def _paid_by(
+    documents: Sequence[ExtractedExpense], transfer: ExpenseRecord, reason: str, s: Situation
+) -> Plan:
+    if len(documents) == 1:
+        merge = Step(kind=StepKind.MERGE, expense_id=transfer.expense_id)
+        return _plan(s, DocumentType.BILL, Status.READY, reason, steps=[merge])
+    rows = [_new_row(document, DocumentType.BILL, s) for document in documents]
+    steps = [
+        Step(kind=StepKind.CREATE, document=index, expense_id=row.expense_id if row else None)
+        for index, row in enumerate(rows)
+    ]
+    steps.append(
+        Step(
+            kind=StepKind.SETTLE_EARLY,
+            expense_id=transfer.expense_id,
+            rows=[row.expense_id for row in rows if row is not None],
+        )
+    )
+    return _plan(s, DocumentType.BILL, Status.READY, reason, steps=steps)
+
+
 def _steps_many(
     documents: Sequence[ExtractedExpense], matches: Sequence[Match], s: Situation
 ) -> list[Step]:
@@ -578,4 +658,4 @@ def _steps_many(
         steps.append(
             Step(kind=StepKind.CREATE, document=index, expense_id=row.expense_id if row else None)
         )
-    return steps + _settle_early(created, s)
+    return steps + _settle_early(created, s, frozenset(taken))

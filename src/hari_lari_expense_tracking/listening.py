@@ -51,6 +51,12 @@ IN_VIEW = 4
 _REPLIED_TO = re.compile(r"reply to (\d+)")
 
 
+def replied_to_id(record: MessageRecord) -> int | None:
+    """The message a bot record says it replied to."""
+    found = _REPLIED_TO.search(record.detail)
+    return int(found.group(1)) if found else None
+
+
 @dataclass(frozen=True)
 class Heard:
     """A message, read, with what it was read against."""
@@ -224,7 +230,9 @@ class Listening:
             reopened = await self._parked_replied_to(message, asked_as)
             if reopened is not None:
                 questions = [reopened, *questions]
-            hinted = await self._question_replied_to(message, questions, asked_as)
+            # A reply that led to a filed receipt by way of something the bot
+            # said is as clear about which receipt is meant as one to the photo.
+            hinted = await self._question_replied_to(message, questions, asked_as) or targeted
 
         conversation = await self._conversation(message, history, questions, targeted, asked_as)
         reading = await self._read(message, conversation, questions, hinted)
@@ -318,6 +326,8 @@ class Listening:
         if asked_as is not None:
             waiting = any(question.key == asked_as.key for question in questions)
             state = "still waiting" if waiting else "already settled"
+            if targeted is not None and targeted.key == asked_as.key:
+                state = f"since settled and filed: {_clip(targeted.detail, 200)}"
             words = f': "{_clip(reply.body, 300)}"' if reply.body else ""
             return f"the bot's question about message {asked_as.message_id} ({state}){words}"
         if targeted is not None:

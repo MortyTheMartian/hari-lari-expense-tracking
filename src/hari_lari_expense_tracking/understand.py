@@ -460,7 +460,10 @@ answer is unlikely to be a correction.
   together", "yes it's the reimbursement", "create four expenses" said of what was proposed.
   Accepting a match while explaining a small difference is agreeing, and the figure is not a
   correction: "accept as 982k total due to roundup" accepts that the transfer paid bills that
-  add up to 982k.
+  add up to 982k. Naming a different expense or transfer than the one proposed is not
+  agreeing: "the transfer exp_20261216_429c08 was a bulk reimbursement for all these", said to a
+  question proposing another row, is "corrects_the_reading" with relation "reimburses_these"
+  and that id in `refers_to`.
 - "its_own_expense": a transfer the bot suspected was reimbursing a bill is its own expense.
   "separate", "sendiri", "alone", "no, that one was paid directly".
 - "not_an_expense": the photo should not be in the books. "not an expense", "bukan", "ignore

@@ -489,7 +489,7 @@ async def test_an_answer_to_a_settled_question_is_told_what_happened(telegram, s
 
     assert outcome.action is Action.IGNORED
     merged_into_one(settings), "and nothing was filed a second time"
-    assert "already been settled" in telegram.texts_to(GROUP_CHAT_ID)[-1]
+    assert "already filed as" in telegram.texts_to(GROUP_CHAT_ID)[-1], "and as what"
 
 
 async def test_which_answer_settled_which_question_is_on_the_record(telegram, settings, stores):
