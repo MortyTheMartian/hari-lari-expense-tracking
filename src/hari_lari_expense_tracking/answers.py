@@ -4,16 +4,16 @@ import logging
 from datetime import timedelta
 
 from . import trace
-from .brief import Intent, Part
+from .brief import Brief, Intent, Part
 from .classifier import ClassificationResult
 from .dialogue import asked_at, misfit
 from .expenses import (
     build_expense,
 )
-from .listening import Heard, plainly, the_bill_among
-from .matching import MatchKind, find_match
+from .listening import RECENT_MESSAGES, Heard, plainly, replied_to_id, the_bill_among
+from .matching import MatchKind, find_match, paid_by_named_transfer
 from .outcome import Outcome, message_from, stored_plan, stored_verdict
-from .plan import Status
+from .plan import Situation, Status, StepKind, plan_paid_by
 from .pricing import Usage
 from .prompt import correction_caption
 from .replies import find_date, parse_reply, what_went_wrong
@@ -22,6 +22,8 @@ from .schema import (
     Action,
     Classification,
     Currency,
+    DocumentType,
+    ExpenseRecord,
     MessageKind,
     round_up_to_k_idr,
 )
@@ -38,6 +40,11 @@ log = logging.getLogger(__name__)
 # that an unrelated question from the morning is not offered as the explanation.
 # It no longer limits which questions are open: that is `chasing.py`'s job.
 QUESTION_MEMORY = timedelta(minutes=30)
+
+# Said once, instead of a reply the bot has already given lately (see `_say_once`).
+PASSED_ON = (
+    "I still cannot act on this, so I have passed it to the owner instead of repeating myself."
+)
 
 
 def _with_amount(verdict: Classification, amount_idr: int | None, said: str) -> Classification:
@@ -139,7 +146,20 @@ class Answers:
         receipt = message_from(asked)
         correcting = targeted is not None and asked.key == targeted.key
         parts = reading.brief.parts
-        if verdict is not None and verdict.expense is not None:
+        payer, unpaid = await self._payer_named(reading.brief, verdict, intent, asked)
+        if unpaid:
+            said = f"{unpaid}, so I have not settled them with it."
+            if correcting:
+                await self._say_once(message, said)
+                return await self._remember(message, Action.IGNORED, said, usage=reading.charged)
+            return await self._follow_up(message, asked, said, usage=reading.charged, restate=True)
+        if payer is None and intent is Intent.AGREES and not correcting:
+            elsewhere = self._names_another_expense(reading.brief, asked)
+            if elsewhere:
+                return await self._follow_up(
+                    message, asked, elsewhere, usage=reading.charged, restate=True
+                )
+        if payer is None and verdict is not None and verdict.expense is not None:
             if intent is Intent.SPLITS_THE_EXPENSE and await self._lists_the_open_bills(
                 receipt, verdict, parts
             ):
@@ -215,7 +235,7 @@ class Answers:
         earlier = list(self._question_on(asked).answers)
         if correcting:
             assert targeted is not None
-            if intent is Intent.AGREES:
+            if intent is Intent.AGREES and payer is None:
                 await self._say_in_group(
                     message, f"That one is already filed as {targeted.detail}. Nothing changed."
                 )
@@ -224,6 +244,16 @@ class Answers:
                 )
             trace.note("withdraw", "row withdrawn for a correction", receipt=targeted.message_id)
             earlier += await self._withdraw(targeted)
+
+        # On the row itself, so that a corrected figure is obvious to anyone
+        # reading the spreadsheet rather than only to anyone reading the log.
+        comment = f"{message.sender_label}: {message.body}"
+        if earlier:
+            comment += f" (earlier: {'; '.join(earlier)})"
+
+        if payer is not None:
+            outcome = await self._file_as_paid_by(receipt, verdict, asked, payer, comment)
+            return await self._report_answer(message, asked, receipt, outcome)
 
         if intent is Intent.SPLITS_THE_EXPENSE:
             return await self._split(message, asked, verdict, parts)
@@ -256,12 +286,6 @@ class Answers:
                 Usage(self._model_name(), 0, 0, 0, 0),
             )
 
-        # On the row itself, so that a corrected figure is obvious to anyone
-        # reading the spreadsheet rather than only to anyone reading the log.
-        comment = f"{message.sender_label}: {message.body}"
-        if earlier:
-            comment += f" (earlier: {'; '.join(earlier)})"
-
         resumed = None
         if intent is Intent.AGREES:
             resumed = await self._resume(receipt, corrected, asked, comment)
@@ -288,7 +312,12 @@ class Answers:
                 asked_why=asked.detail,
                 stated=tuple(plan.stated) if plan is not None else (),
             )
+        return await self._report_answer(message, asked, receipt, outcome)
 
+    async def _report_answer(
+        self, message: Message, asked: MessageRecord, receipt: Message, outcome: Outcome
+    ) -> Outcome:
+        """Close what else the answer settled, and say what was done."""
         settled = await self._reconsider_open_questions(receipt)
         if outcome.action not in (Action.ASKED_HUMAN, Action.PARKED):
             # A new question or a parking notice was already said in the group,
@@ -296,6 +325,155 @@ class Answers:
             await self._say_in_group(message, _confirmation(outcome, settled))
         await self._tell_owner(answer_notice(message, asked, outcome.detail))
         return outcome
+
+    async def _payer_named(
+        self,
+        brief: Brief,
+        verdict: Classification | None,
+        intent: Intent | None,
+        asked: MessageRecord,
+    ) -> tuple[ExpenseRecord | None, str]:
+        """A transfer on file the answer names as what paid the bills it is about.
+
+        "The transfer receipt (exp_20261216_429c08) was a bulk reimbursement for
+        all these" was read as a yes to the question, which proposed merging
+        one of the nine bills into a different transfer, and that merge was
+        carried out: the opposite of what was said. An expense id written in
+        the answer is the plainest thing in it, so a transfer-only row it names
+        decides what paid these bills, whatever the intent was read as.
+
+        Returns the row, or the row and why the bills cannot be what it paid.
+        None when nothing such is named, when it is the very row the question
+        proposed, or when the answer says the receipt is no expense or its own.
+        """
+        named = brief.refers_to.expense_id
+        if (
+            named is None
+            or self._expenses is None
+            or verdict is None
+            or verdict.expense is None
+            or verdict.document_type is not DocumentType.BILL
+            or intent in (Intent.NOT_AN_EXPENSE, Intent.ITS_OWN_EXPENSE)
+        ):
+            return None, ""
+        rows = await self._expenses.load_expenses()
+        row = next((row for row in rows if row.expense_id.lower() == named.lower()), None)
+        if row is None or not row.has_transfer or row.has_bill:
+            return None, ""
+        plan = stored_plan(asked)
+        proposed = plan is not None and any(
+            step.kind is StepKind.MERGE and step.expense_id == row.expense_id for step in plan.steps
+        )
+        if proposed and not verdict.more_expenses:
+            return None, ""
+        amounts = [round_up_to_k_idr(document.amount_idr or 0) for document in verdict.expenses]
+        return row, paid_by_named_transfer(amounts, row)
+
+    @staticmethod
+    def _names_another_expense(brief: Brief, asked: MessageRecord) -> str:
+        """What to say when a yes names an expense the question did not propose.
+
+        Carrying out the proposal then would do one thing while the person
+        meant another, so the question is put again, saying so.
+        """
+        named = brief.refers_to.expense_id
+        plan = stored_plan(asked)
+        if named is None or plan is None:
+            return ""
+        involved = {plan.expense_id, *plan.candidates}
+        for step in plan.steps:
+            involved |= {step.expense_id, *step.rows}
+        if named.lower() in {expense_id.lower() for expense_id in involved if expense_id}:
+            return ""
+        return (
+            f"You mentioned {named}, but that is not what I proposed, so I have not done "
+            f"anything yet. What I asked: {asked.detail}."
+        )
+
+    async def _file_as_paid_by(
+        self,
+        receipt: Message,
+        verdict: Classification,
+        asked: MessageRecord,
+        payer: ExpenseRecord,
+        comment: str,
+    ) -> Outcome:
+        """File the bills as paid by the transfer a person named, taking its row over."""
+        existing = await self._expenses.load_expenses()
+        transfer = next((row for row in existing if row.expense_id == payer.expense_id), None)
+        if transfer is None or transfer.has_bill:
+            # Withdrawing a correction's rows may have taken it too.
+            return await self._file_expense(
+                receipt,
+                ClassificationResult(verdict, Usage(self._model_name(), 0, 0, 0, 0)),
+                asked.photo_path,
+                comment=comment,
+                answered=True,
+                asked_why=asked.detail,
+            )
+        stated_on = find_date(receipt.body, receipt.received_on)
+        plan, why_not = plan_paid_by(
+            verdict,
+            transfer,
+            Situation(
+                existing=existing,
+                recipients=self._recipients,
+                message_id=receipt.message_id,
+                url=telegram_message_url(receipt.chat.id, receipt.message_id),
+                received_on=receipt.received_on,
+                stated_on=stated_on,
+                caption=receipt.body,
+                comment=comment,
+                answered=True,
+            ),
+        )
+        assert plan is not None, why_not  # checked by `_payer_named` against the same amounts
+        trace.note("paid_by", "a person named the transfer", transfer=transfer.expense_id)
+        return await self._carry_out(
+            receipt,
+            ClassificationResult(verdict, Usage(self._model_name(), 0, 0, 0, 0)),
+            asked.photo_path,
+            plan,
+            comment=comment,
+            stated_on=stated_on,
+        )
+
+    async def _say_once(self, message: Message, text: str) -> None:
+        """Say this in the group, unless the bot said it lately already.
+
+        A reply that did not help the first time does not help the second. The
+        person rephrases, the bot answers in the same words, and the group sees
+        a loop: three corrections in a row were each told no question was open.
+        So the second time the owner is told instead, and after that nothing is
+        said at all.
+        """
+        try:
+            history = await self._log.recent(message.chat.id, RECENT_MESSAGES)
+        except Exception:
+            log.exception("could not read back what the bot said lately")
+            history = []
+        said = {record.body for record in history if record.action is Action.BOT_SAID}
+        if text not in said:
+            await self._say_in_group(message, text)
+            return
+        trace.note("loop_guard", "not said again")
+        if PASSED_ON in said:
+            return
+        await self._say_in_group(message, PASSED_ON)
+        await self._tell_owner(
+            f"{message.sender_label or 'Someone'} keeps writing something I cannot act on, "
+            f"and my answer did not help:\n\n{message.body}\n\nPlease have a look."
+        )
+
+    async def _photos_of(self, expense_id: str | None) -> list[str]:
+        """The links to the photos behind an expense, to reply to when correcting it."""
+        if expense_id is None or self._expenses is None:
+            return []
+        rows = await self._expenses.load_expenses()
+        row = next((row for row in rows if row.expense_id.lower() == expense_id.lower()), None)
+        if row is None:
+            return []
+        return [url for url in (row.bill_photo_url, row.transfer_photo_url) if url]
 
     async def _resume(
         self, receipt: Message, result: ClassificationResult, asked: MessageRecord, comment: str
@@ -368,23 +546,24 @@ class Answers:
     async def _filed_receipt_replied_to(
         self, message: Message, questions: list[MessageRecord]
     ) -> MessageRecord | None:
-        """A receipt already in the books that this message is a reply to.
+        """A receipt already in the books that this message replies to, directly or not.
 
         This is how a mistake is fixed after the question is long gone: reply to
-        the original photo and say what is wrong. None when the reply points at
-        a question bubble, a receipt still being asked about, or anything the
-        bot did not file.
+        the original photo, to the bot's question about it, or to what the bot
+        said when it filed it, and say what is wrong. Only the photo used to
+        count, and three corrections typed under the settled question and under
+        the bot's "Done" were each told nothing was waiting. None when the reply
+        leads to a receipt still being asked about, or to anything not filed.
         """
         replied_to = message.reply_to_message
         if replied_to is None or self._expenses is None:
             return None
-        key = (message.chat.id, replied_to.message_id)
-        if any(question.key == key for question in questions):
-            return None
         try:
-            record = await self._log.latest_for(*key)
+            record = await self._receipt_behind(message.chat.id, replied_to.message_id)
         except Exception:
             log.exception("could not look up the receipt %s replied to", replied_to.message_id)
+            return None
+        if record is None or any(question.key == record.key for question in questions):
             return None
         filed = (
             Action.CREATED_EXPENSE,
@@ -392,8 +571,30 @@ class Answers:
             Action.SETTLED_MANY,
             Action.DUPLICATE_EXPENSE,
         )
-        if record is None or record.action not in filed or stored_verdict(record) is None:
+        if record.action not in filed or stored_verdict(record) is None:
             return None
+        return record
+
+    async def _receipt_behind(self, chat_id: int, message_id: int) -> MessageRecord | None:
+        """The newest word on the receipt a message stands for.
+
+        The message itself, unless the bot sent it: everything the bot says is
+        logged as a reply to a message (see `_record_bot_said`), a question to
+        its receipt and a confirmation to the answer it acted on, and an answer
+        names the question it was given to. So at most two steps lead from
+        anything the bot said back to the photo it was about.
+        """
+        record = await self._log.latest_for(chat_id, message_id)
+        if record is not None and record.action is Action.BOT_SAID:
+            about = replied_to_id(record)
+            record = await self._log.latest_for(chat_id, about) if about is not None else None
+        if (
+            record is not None
+            and record.action in (Action.ANSWERED, Action.IGNORED)
+            and record.question_message_id is not None
+        ):
+            asked = await self._log.question_asked_as(chat_id, record.question_message_id)
+            record = await self._log.latest_for(*asked.key) if asked is not None else None
         return record
 
     async def _parked_replied_to(
@@ -578,10 +779,16 @@ class Answers:
         """
         if asked is None or any(question.key == asked.key for question in questions):
             return None
-        await self._say_in_group(
+        # A receipt that was filed is among `questions` by now, reopened for
+        # correction, so what is left here never reached the books. Only what
+        # can actually be done next is offered.
+        latest = await self._log.latest_for(*asked.key)
+        became = f" ({latest.detail})" if latest is not None and latest.detail else ""
+        await self._say_once(
             message,
-            "That question has already been settled, so I have left things as they are. "
-            "If it was settled wrongly, say what the expense should be and I will look again.",
+            f"That question has already been settled{became}, so I have left things as "
+            "they are. If that was wrong, send the photo again with a caption saying what "
+            "it is.",
         )
         return await self._remember(
             message,
@@ -608,20 +815,32 @@ class Answers:
         """
         if reading.read_by is not ReadBy.MODEL or not reading.brief.is_an_answer:
             return None
+        named = reading.brief.refers_to.expense_id
+        photos = await self._photos_of(named)
         if set_aside:
             about = ", ".join(str(question.message_id) for question in set_aside)
-            await self._say_in_group(
+            await self._say_once(
                 message,
                 "I did not use that, because it is not a reply to anything and the "
                 f"questions I still have open were asked a while ago (about message {about}). "
                 "Reply directly to the question you mean (long-press it, then Reply).",
             )
             detail = f"not a reply, and the open questions ({about}) were out of view"
-        else:
-            await self._say_in_group(
+        elif photos:
+            # Sending the photo again, the advice below, would only find it
+            # filed already. A correction goes under the photo that was filed.
+            await self._say_once(
                 message,
-                "I have no question open, so I could not use that. If it was about a photo, "
-                "send the photo again and I will ask about it.",
+                f"I could not tell which photo that is about. To change {named}, reply to "
+                f"its photo ({' or '.join(photos)}) and say what it should be.",
+            )
+            detail = f"a correction to {named} that replies to none of its photos"
+        else:
+            await self._say_once(
+                message,
+                "I have no question open, so I could not use that. To correct an expense "
+                "already filed, reply to its photo and say what it should be; otherwise send "
+                "the photo again and I will ask about it.",
             )
             detail = f"nothing was waiting to answer {message.body!r}"
         return await self._remember(message, Action.IGNORED, detail, usage=reading.charged)
@@ -629,7 +848,7 @@ class Answers:
     async def _not_understood(self, message: Message, reading: Reading) -> Outcome:
         """Say what is still missing, so the next answer can settle it."""
         note = reading.brief.note if reading.read_by is ReadBy.MODEL else ""
-        await self._say_in_group(message, note or what_went_wrong(parse_reply(message.body)))
+        await self._say_once(message, note or what_went_wrong(parse_reply(message.body)))
         return await self._remember(
             message,
             Action.IGNORED,

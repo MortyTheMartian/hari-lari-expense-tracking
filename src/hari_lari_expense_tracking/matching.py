@@ -964,6 +964,53 @@ def find_early_transfer(
     return found[0] if len(found) == 1 else None
 
 
+def find_transfer_sent_just_before(
+    amounts_k: Sequence[int], existing: Sequence[ExpenseRecord], message_number: int | None
+) -> ExpenseRecord | None:
+    """The transfer filed just before a photo of several bills, when they add up to it.
+
+    A reimbursement recap is photographed after the money has gone: the
+    transfer first, then one page listing every bill it repaid. Matched one
+    bill at a time, the recap paired its 504,500 with an unrelated 505 k
+    transfer from a month before and asked only about that, while its nine
+    bills summed to the rupiah to the 4,867,950 transfer sent the message
+    before. So the photo is held against the transfer next to it first, as a
+    whole: adjacency and the sum are the link, as they are for a run of bills
+    sent just before their transfer, and no name or category is needed.
+    Exactly one transfer must fit.
+    """
+    if message_number is None or len(amounts_k) < 2:
+        return None
+    total = sum(amounts_k)
+    fits = [
+        row
+        for row in existing
+        if is_ours(row.expense_id)
+        and row.has_transfer
+        and not row.has_bill
+        and not is_a_share(row.comment)
+        and 0 < message_number - _message_number(row.transfer_photo_url) <= ADJACENT_MESSAGES
+        and _sums_to(total, row.amount_k_idr, len(amounts_k))
+    ]
+    return fits[0] if len(fits) == 1 else None
+
+
+def paid_by_named_transfer(amounts_k: Sequence[int], transfer: ExpenseRecord) -> str:
+    """Why a transfer a person named cannot have paid these bills, or nothing when it can.
+
+    A person's word replaces the adjacency and the links matching would want,
+    but not the arithmetic: bills that do not add up to the transfer are not
+    what it paid, whoever says so.
+    """
+    total = sum(amounts_k)
+    if _sums_to(total, transfer.amount_k_idr, len(amounts_k)):
+        return ""
+    return (
+        f"the {len(amounts_k)} bill(s) come to {total} k IDR, but {transfer.expense_id} "
+        f"is {transfer.amount_k_idr} k IDR"
+    )
+
+
 def _agrees_with_stated_date(bill: ExpenseRecord, transfer: ExpenseRecord) -> bool:
     if not is_dated_by_hand(bill.comment):
         return True

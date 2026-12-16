@@ -178,7 +178,7 @@ class Executing:
         existing = {row.expense_id: row for row in await self._expenses.load_expenses()}
         transfer = existing.get(step.expense_id or "")
         bills = [existing[expense_id] for expense_id in step.rows if expense_id in existing]
-        if transfer is None or len(bills) != len(step.rows):
+        if transfer is None or transfer.has_bill or len(bills) != len(step.rows):
             trace.note("early_transfer", "no longer stands", transfer=step.expense_id)
             return ""
         trace.note(
